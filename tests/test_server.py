@@ -7,7 +7,30 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from pydantic import BaseModel
+
+from probatrix import Probatrix, Field, template
+from probatrix.engine import run_template
 from probatrix.server import create_app
+
+def _boom(p) -> float:                                    # noqa: ARG001
+    raise LookupError("表里没有这个牌号")
+
+
+class _BadParams(BaseModel):
+    """派生函数会抛异常的参数模型（派生失败通道测试用）。"""
+
+    steel: str = "Q999"
+    f: float = Field(-1.0, label="强度", derived=_boom)
+
+
+def _bad_meta():
+    @template("坏表模板")
+    def calc(p: _BadParams) -> Probatrix:                 # noqa: ARG001
+        return Probatrix().p("跑了")
+
+    return calc.__probatrix_template__
+
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES = ROOT / "examples"
@@ -38,9 +61,13 @@ def test_template_schema(client: TestClient) -> None:
     assert r.status_code == 200
     params = r.json()["params"]
     names = [p["name"] for p in params]
-    assert names == ["steel", "gamma_x", "Wx", "Mx"]   # 声明顺序；强度由牌号查表，非输入
+    # 声明顺序；f（抗弯强度）是派生只读值，紧跟在它所依赖的牌号后面
+    assert names == ["steel", "f", "gamma_x", "Wx", "Mx"]
     steel = params[0]
     assert steel["label"] == "钢材牌号" and steel["choices"] == ["Q235B", "Q355B"]
+    # 派生标记透到 schema（前端据此渲染只读读数，不给输入框）
+    assert params[1]["derived"] is True
+    assert "derived" not in params[2]
 
 
 def test_template_404(client: TestClient) -> None:
@@ -65,6 +92,52 @@ def test_run_ok(client: TestClient) -> None:
     assert data["ok"] is True and data["all_ok"] is True
     assert "验算项" in data["md"]
     assert data["checks"][0]["ratio"] == pytest.approx(0.443, abs=1e-3)
+    # 派生只读值随结果返回：界面直接显示这一格，不依赖前端再查表
+    assert data["derived"] == {"f": 215.0}
+
+
+def test_derived_not_stored_in_project(client: TestClient) -> None:
+    """派生只读值不落盘：工程里存着旧值（换表前算死的 f=100）时，回写即清掉。"""
+    doc = {
+        "name": "P", "views": {},
+        "items": [{
+            "id": "i1", "name": "GL-1", "template_id": "gl.calc",
+            "template_hash": "h",
+            "params": {"steel": "Q235B", "f": 100.0, "Mx": 100},   # f 是派生字段
+        }],
+    }
+    client.put("/api/project", json=doc)
+    params = client.get("/api/project").json()["items"][0]["params"]
+    assert "f" not in params and params["steel"] == "Q235B"
+
+
+def test_derived_old_value_does_not_block_run(client: TestClient) -> None:
+    """老工程存着越界的派生值（gt=0 但为 0）：校验不因此失败，按当前选择重算。"""
+    r = client.post("/api/run",
+                    json={"template_id": "gl.calc",
+                          "params": {"steel": "Q355B", "f": 0}})
+    data = r.json()
+    assert data["ok"] is True
+    assert data["derived"]["f"] == 305.0          # 按 Q355B 重算，旧值 0 无效
+    assert data["derived_errors"] == {}
+
+
+def test_derived_failure_reported(client: TestClient) -> None:
+    """派生求值失败要把「用了默认值」告诉界面，而不是默默换个数。"""
+    result = run_template(_bad_meta(), {"steel": "Q999"})
+    assert result.ok
+    assert result.derived == {}
+    assert "f" in result.derived_errors
+
+
+def test_run_derived_follows_choice(client: TestClient) -> None:
+    """换牌号 → 派生值跟着变（界面读数与计算取值同源）。"""
+    r = client.post("/api/run",
+                    json={"template_id": "gl.calc", "params": {"steel": "Q355B"}})
+    data = r.json()
+    assert data["derived"]["f"] == 305.0
+    # 计算书里的强度也跟着变（0.443 → 0.312）
+    assert data["checks"][0]["ratio"] == pytest.approx(0.312, abs=1e-3)
 
 
 def test_run_error_visible(client: TestClient) -> None:

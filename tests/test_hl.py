@@ -5,33 +5,35 @@
 **锁口径**（防止后续改动悄悄改了算法），不构成「算法正确」的证明。
 拿到真实工程算例后，应新增对账测试与本节并列。
 
-手算过程（默认参数 b=300, h=500, C30, HRB400/HPB300, c=25,
-dsv=8(2 肢), d=20(5 根), M=150 kN·m, Mq=110 kN·m, V=120 kN, 一类环境）：
+手算过程（默认参数 b=300, h=500, C30, HRB400/HPB300, dsv=8(2 肢),
+d=20(5 根), M=150 kN·m, Mq=110 kN·m, V=120 kN, 一类环境）。
+保护层 c 不再是手填项，由模板派生：表 8.2.1 一类环境梁取 20mm，
+又与 2.0.10 条的「不小于 d 与 15mm」取大 → c = max(20, 20, 15) = 20 mm：
 
-    h0  = 500 - (25 + 8 + 20/2)                       = 457 mm
+    h0  = 500 - (20 + 8 + 20/2)                       = 462 mm
     εcu = min(0.0033, 0.0033-(30-50)e-5)              = 0.0033
-    ξb  = 0.8 / (1 + 360/(2e5 × 0.0033))              = 0.51765
-    αs  = 150e6 / (1×14.3×300×457²)                   = 0.167418
-    ξ   = 1-√(1-2αs)                                  = 0.184424
-    γs  = 1-0.5ξ                                      = 0.907788
-    As,req = 150e6/(360×0.907788×457)                 = 1004.4 mm²
+    ξb  = 0.8 / (1 + 360/(2e5 × 0.0033))               = 0.51765
+    αs  = 150e6 / (1×14.3×300×462²)                   = 0.163814
+    ξ   = 1-√(1-2αs)                                  = 0.180017
+    γs  = 1-0.5ξ                                      = 0.909992
+    As,req = 150e6/(360×0.909992×462)                 = 991.1 mm²
     As  = 5×π×20²/4                                   = 1570.8 mm²
     ρmin = max(0.20%, 45×1.43/360)                    = 0.20 %
     As,min = 0.20%×300×500                            = 300 mm²
     x   = 360×1570.8/(1×14.3×300)                     = 131.8 mm
-    Mu  = 14.3×300×131.8×(457-131.8/2)                = 221.2 kN·m
-    hw/b = 457/300 = 1.523 ≤ 4 → 系数 0.25
-    Vlim = 0.25×1×14.3×300×457                        = 490.1 kN
-    Vc  = 0.7×1.43×300×457                            = 137.2 kN
+    Mu  = 14.3×300×131.8×(462-131.8/2)                = 224.0 kN·m
+    hw/b = 462/300 = 1.54 ≤ 4 → 系数 0.25
+    Vlim = 0.25×1×14.3×300×462                        = 495.5 kN
+    Vc  = 0.7×1.43×300×462                            = 138.7 kN
     Asv = 2×π×8²/4                                    = 100.5 mm²
-    Vs  = 270×(100.5/200)×457                         = 62.0 kN
-    Vcs = 137.2+62.0                                  = 199.3 kN
-    σsq = 110e6/(0.87×457×1570.8)                     = 176.13 N/mm²
+    Vs  = 270×(100.5/200)×462                         = 62.7 kN
+    Vcs = 138.7+62.7                                  = 201.4 kN
+    σsq = 110e6/(0.87×462×1570.8)                     = 174.23 N/mm²
     ρte = 1570.8/(0.5×300×500)                        = 0.020944
-    ψ   = 1.1-0.65×2.01/(0.020944×176.13)             = 0.74579
-    cs  = 25+8 = 33 mm，deq = 20/1.0 = 20 mm
-    wmax = 1.9×0.74579×(176.13/2e5)×(1.9×33+0.08×20/0.020944)
-                                                      = 0.174 mm
+    ψ   = 1.1-0.65×2.01/(0.020944×174.23)             = 0.74195
+    cs  = 20+8 = 28 mm，deq = 20/1.0 = 20 mm
+    wmax = 1.9×0.74195×(174.23/2e5)×(1.9×28+0.08×20/0.020944)
+                                                      = 0.159 mm
 """
 
 from __future__ import annotations
@@ -105,6 +107,8 @@ def test_hl_contract(meta):
         "alpha_cv_mode == '集中荷载独立梁'"
     # 环境类别下拉
     assert metas["env"]["choices"] == ["一类", "二a类", "二b类", "三a类", "三b类"]
+    # 保护层是派生只读值（按环境类别与混凝土等级自动带出），不是用户输入项
+    assert metas["c"].get("derived") is True
     # 单位
     assert metas["M"]["unit"] == "kN·m"
     assert metas["V"]["unit"] == "kN"
@@ -136,18 +140,20 @@ def test_hl_default_case(meta):
     r = _run(meta)
     assert r.ok, r.error
     assert r.all_ok is True
-    # 最大比值来自保护层 25/20 = 0.8（构造要求已并入 check）
-    assert _close(r.max_ratio, 0.8)
+    # 保护层已由模板自动取值，不再产生 0.8 那个恒等比值；
+    # 最大比值来自纵筋净距 36/25 = 0.694
+    assert _close(r.max_ratio, 0.694444, 1e-5)
+    assert r.derived["c"] == 20.0
 
     # 受弯承载力
     c = _check(r, "受弯承载力")
     assert _close(c["value"], 150.0)
-    assert _close(c["limit"], 221.16, 1e-3)
+    assert _close(c["limit"], 223.985, 1e-3)
     assert c["passed"] is True
 
     # 需求配筋对应的受压区高度
     c = _check(r, "相对受压区高度（需求）")
-    assert _close(c["value"], 0.184424, 1e-4)
+    assert _close(c["value"], 0.180017, 1e-4)
     assert _close(c["limit"], 0.517647, 1e-4)
 
     # 最小配筋面积
@@ -158,21 +164,23 @@ def test_hl_default_case(meta):
     # 受剪截面限制
     c = _check(r, "受剪截面限制")
     assert _close(c["value"], 120.0)
-    assert _close(c["limit"], 490.13, 1e-3)
+    assert _close(c["limit"], 495.495, 1e-3)
 
     # 斜截面受剪承载力
     c = _check(r, "斜截面受剪承载力")
-    assert _close(c["limit"], 199.26, 1e-3)
+    assert _close(c["limit"], 201.44, 1e-3)
 
     # 裂缝宽度（一类环境，限值 0.30）
     c = _check(r, "最大裂缝宽度")
-    assert _close(c["value"], 0.1736, 1e-3)
+    assert _close(c["value"], 0.15915, 1e-3)
     assert _close(c["limit"], 0.30)
     assert c["passed"] is True
 
     # V ≤ 0.7ftbh0：最小配箍率的验算项不应出现
     names = [x["name"] for x in r.checks]
     assert "最小配箍率" not in names
+    # 保护层恒满足（模板自动取值），不占一条 check，只在正文写算式
+    assert "保护层厚度" not in names
 
 
 def test_hl_metrics(meta):
@@ -180,9 +188,9 @@ def test_hl_metrics(meta):
     m = _run(meta).metrics
     assert m["实配纵筋"] == "5Φ20"
     assert m["实配配箍"] == "Φ8@200（2 肢）"
-    assert m["Mu"].startswith("221.2")
-    assert m["Vcs"].startswith("199.3")
-    assert m["wmax"].startswith("0.174")
+    assert m["Mu"].startswith("224.0")
+    assert m["Vcs"].startswith("201.4")
+    assert m["wmax"].startswith("0.159")
 
 
 def test_hl_book_structure(meta):
@@ -225,7 +233,7 @@ def test_hl_over_reinforced_raises(meta):
 
 def test_hl_invalid_h0_raises(meta):
     """梁高小于保护层+箍筋+半个纵筋：h0 ≤ 0，报错而不是负面积。"""
-    r = _run(meta, h=40, c=25, dsv=8, d=20)     # h0 = 40-25-8-10 = -3 mm
+    r = _run(meta, h=35, dsv=8, d=20)           # 派生 c=20 → h0 = 35-20-8-10 = -3 mm
     assert r.ok is False
     assert "h0" in r.error
 
@@ -277,13 +285,13 @@ def test_hl_concentrated_load_mode(meta):
     r = _run(meta, alpha_cv_mode="集中荷载独立梁", shear_a=1500)
     assert r.ok
     c = _check(r, "斜截面受剪承载力")
-    assert _close(c["limit"], 147.77, 1e-3)
+    assert _close(c["limit"], 149.413, 1e-3)
     assert r"\lambda = 3.0000" in r.md
 
     # a=500 → λ=500/457=1.094 < 1.5 → 取 1.5；αcv = 1.75/2.5 = 0.7
     r2 = _run(meta, alpha_cv_mode="集中荷载独立梁", shear_a=500)
     c2 = _check(r2, "斜截面受剪承载力")
-    assert _close(c2["limit"], 199.26, 1e-3)    # 与一般受弯构件相同
+    assert _close(c2["limit"], 201.44, 1e-3)    # 与一般受弯构件相同
 
 
 # ----------------------------------------------------------------------
@@ -318,28 +326,27 @@ def test_hl_fyv_capped_at_360(meta):
     r = _run(meta, rebar_sv="HRB500")
     assert r.ok
     c = _check(r, "斜截面受剪承载力")
-    # Vc = 137.237；Vs = 360×(100.53/200)×457 = 82.70 → Vcs = 219.94
-    assert _close(c["limit"], 137.237 + 360 * (100.531 / 200) * 457 / 1000, 1e-3)
+    # Vc = 138.739；Vs = 360×(100.53/200)×462 = 83.60 → Vcs = 222.34
+    assert _close(c["limit"], 138.739 + 360 * (100.531 / 200) * 462 / 1000, 1e-3)
 
 
 # ----------------------------------------------------------------------
 # 构造核对（第七节表格是文字，不做 check；用 md 断言锁口径）
 # ----------------------------------------------------------------------
 def test_hl_detail_checks_enter_conclusion(meta):
-    """强制性构造要求走 check：进汇总表，也让 all_ok 变 False。"""
-    # 保护层 15 < 一类环境的 20
-    r = _run(meta, c=15)
-    assert r.ok and r.all_ok is False
-    assert _check(r, "保护层厚度")["passed"] is False
+    """强制性构造要求走 check：进汇总表，也让 all_ok 变 False。
 
-    # 纵筋净距不足：b=200、4Φ25 → (200-2×33-100)/3 = 11.3 mm < 25
+    保护层是例外：它由模板按规范自动取值（派生只读），不可能不满足，
+    因此不占 check，只在正文里写出算式。
+    """
+    # 纵筋净距不足：b=200、4Φ25，c 派生为 25 → (200-2×33-100)/3 = 11.3 mm < 25
     r2 = _run(meta, b=200, n=4, d=25)
     assert r2.ok and r2.all_ok is False
     assert _check(r2, "纵筋水平净距")["passed"] is False
 
-    # 默认算例三项都满足
+    # 默认算例：仍走 check 的两项构造要求都满足
     r3 = _run(meta)
-    for name in ("保护层厚度", "纵筋直径", "纵筋水平净距"):
+    for name in ("纵筋直径", "纵筋水平净距"):
         assert _check(r3, name)["passed"] is True
 
     # 箍筋相关内容属「宜」，不进 check，只在推荐性表格里
@@ -348,10 +355,26 @@ def test_hl_detail_checks_enter_conclusion(meta):
 
 
 def test_hl_c25_forces_thicker_cover(meta):
-    """C25 及以下保护层按表 8.2.1 注 1 加 5mm：要求由 20 变 25。"""
-    r = _run(meta, concrete="C25", c=22)
-    c = _check(r, "保护层厚度")
-    assert c["limit"] == 25.0 and c["passed"] is False
+    """C25 及以下保护层按表 8.2.1 注 1 加 5mm：一类环境由 20 变 25。"""
+    assert _run(meta, concrete="C25").derived["c"] == 25.0
+    # 二 a 类（表值 25）再叠加 C25 的 +5 → 30
+    assert _run(meta, concrete="C25", env="二a类").derived["c"] == 30.0
+    # C30 不受注 1 影响
+    assert _run(meta, concrete="C30", env="二a类").derived["c"] == 25.0
+
+
+def test_hl_cover_follows_env(class_meta=None):
+    """保护层随环境类别派生：一类 20、二 a 25、三 b 50。"""
+    meta = _load_hl().calc.__probatrix_template__
+    assert _run(meta, env="一类").derived["c"] == 20.0
+    assert _run(meta, env="三b类").derived["c"] == 50.0
+
+
+def test_hl_cover_not_less_than_bar_diameter():
+    """2.0.10 条：保护层不小于受力钢筋公称直径（大直径钢筋时由 d 抬起来）。"""
+    meta = _load_hl().calc.__probatrix_template__
+    # 一类环境表值 20，Φ25 纵筋：20 < 25 → 取 25
+    assert _run(meta, n=5, d=25).derived["c"] == 25.0
 
 
 def test_hl_stirrup_spacing_limit_tracks_v(meta):
@@ -364,7 +387,8 @@ def test_hl_stirrup_spacing_limit_tracks_v(meta):
 def test_hl_over_provided_steel_capped_by_xi_b_h0(meta):
     """超配很多时按 6.2.13 取 x = ξb·h0 计承载力，正文里写明这一步。
 
-    b=300, h=500, 8Φ25：h0 = 500-(25+8+12.5) = 454.5
+    b=300, h=500, 8Φ25：派生 c = max(表值 20, d 25, 15) = 25 →
+    h0 = 500-(25+8+12.5) = 454.5
     As = 3927.0 mm²，x_real = 360×3927/(14.3×300) = 329.5 mm
     ξb·h0 = 0.51765×454.5 = 235.3 mm → 取 x = 235.3 计 Mu
     """
@@ -386,7 +410,7 @@ def test_hl_insufficient_steel_is_stated_in_prose(meta):
     assert "截面不满足" in r.md
     assert "尚缺" not in r.md
     assert _check(r, "相对受压区高度（需求）")["passed"] is False
-    # 实配 5Φ20 本身没超界限（x_real 158.4 < ξb·h0 238.1），只是不够——
+    # 实配 5Φ20 本身没超界限（x_real 131.8 < ξb·h0 239.2），只是不够——
     # 所以「实配受压区高度」通过，受弯承载力不通过。
     assert _check(r, "实配受压区高度")["passed"] is True
     assert _check(r, "受弯承载力")["passed"] is False
@@ -398,10 +422,10 @@ def test_hl_cover_check_regression_250x1200(meta):
     曾经的漏报：构造要求在正文表格里写「不满足」，但没走 check，
     批量表格与导出仍显示「满足」——正文说一套、状态说另一套。
     """
-    r = _run(meta, b=250, h=1200, c=30, dsv=10, n=6, d=25)
+    r = _run(meta, b=250, h=1200, dsv=10, n=6, d=25)
     assert r.ok
     c = _check(r, "纵筋水平净距")
-    assert _close(c["value"], 4.0, 1e-9)
+    assert _close(c["value"], 6.0, 1e-9)      # (250-2×(25+10)-6×25)/5
     assert c["limit"] == 25.0
     assert c["passed"] is False
     assert r.all_ok is False
@@ -409,7 +433,7 @@ def test_hl_cover_check_regression_250x1200(meta):
 
 def test_hl_clear_spacing_exactly_at_limit_passes(meta):
     """净距恰好等于限值时判满足（边界不误报）。"""
-    # 求 b 使 (b - 2(c+dsv) - n*d)/(n-1) = max(25, d) = 25（n=4, d=25, c=25, dsv=8）
+    # 求 b 使 (b - 2(c+dsv) - n*d)/(n-1) = max(25, d) = 25（n=4, d=25, c=25(派生), dsv=8）
     # b = 25*3 + 2*33 + 4*25 = 75 + 66 + 100 = 241
     r = _run(meta, b=241, n=4, d=25)
     c = _check(r, "纵筋水平净距")

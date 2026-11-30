@@ -8,8 +8,11 @@
         ...
         return b
 
-装饰器只在函数上打 `__probatrix_template__` 标记，不做全局注册——
-加载器扫描模板目录、import 模块后按标记收集，importlib reload 安全。
+    装饰器只在函数上打 `__probatrix_template__` 标记，不做全局注册——
+    加载器扫描模板目录、import 模块后按标记收集，importlib reload 安全。
+
+参数里的派生只读项（`Field(derived=...)`）在此收集进 meta.derived，
+由引擎在运行前求值写回参数实例，界面拿到 RunResult.derived 显示读数。
 """
 
 from __future__ import annotations
@@ -19,6 +22,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, get_type_hints
 
 from pydantic import BaseModel
+
+from .fields import derived_fields
 
 __all__ = ["TemplateMeta", "template"]
 
@@ -36,10 +41,46 @@ class TemplateMeta:
     accepts_name: bool = False                 # 模板函数声明了可选 name 形参时为 True
     requires: list[str] = field(default_factory=list)     # 模板声明的第三方库（import 名）
     missing_deps: list[str] = field(default_factory=list) # 环境检查后缺失的库（加载时填）
+    derived: dict[str, Callable[[Any], Any]] = field(default_factory=dict)  # 派生只读参数
 
     def make_params(self, data: dict[str, Any]) -> BaseModel:
-        """用参数 JSON 构造参数实例（校验失败抛 pydantic.ValidationError）。"""
+        """用参数 JSON 构造参数实例（校验失败抛 pydantic.ValidationError）。
+
+        派生只读参数的值一律丢弃：它由当前选择算出来，工程里存着的旧值
+        （换表前算的、或使用者手改过的）既不该生效，也不该因为超出 gt/le
+        范围把整次计算挡在校验阶段。
+        """
+        if self.derived:
+            data = {k: v for k, v in data.items() if k not in self.derived}
         return self.params_model.model_validate(data)
+
+    def apply_derived(
+        self, params: BaseModel,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """求值派生参数并写回参数实例，返回 ({字段名: 值}, {失败字段: 原因})。
+
+        写回是为了「界面显示的值」与「计算读到的值」同源：模板 calc 里照常
+        用 p.该字段 即可，不必再查一次表。单个字段求值抛异常时跳过它——界面
+        那一格标「默认值」，计算继续（默认值兜底），不因为一个读数坏掉整份计算书。
+
+        返回值而不是挂在 self 上：一个 meta 被同模板的所有行、所有并发请求共用，
+        状态挂在 meta 上会被别人覆盖。
+        """
+        values: dict[str, Any] = {}
+        errors: dict[str, str] = {}
+        for name, fn in self.derived.items():
+            try:
+                values[name] = fn(params)
+            except Exception as e:
+                errors[name] = f"{type(e).__name__}: {e}"
+                continue
+        if values:
+            try:
+                for key, value in values.items():
+                    setattr(params, key, value)
+            except Exception:                  # 模型冻结等：退回不校验的拷贝
+                params = params.model_copy(update=values)
+        return values, errors
 
     def run(self, params: BaseModel, name: str = "") -> Any:
         if self.accepts_name:
@@ -62,6 +103,20 @@ def template(
                 f"模板 {func.__module__}.{func.__qualname__} 的第一个参数必须带 "
                 f"Pydantic 模型类型注解（参数声明），如 def calc(p: GLParams)"
             )
+        derived = derived_fields(params_model)
+        # 派生参数由引擎求值，用户永远不填——它必须带默认值，
+        # 否则校验参数时会报「字段缺失」而界面没有可填的输入框。
+        no_default = [
+            name for name in derived
+            if params_model.model_fields[name].is_required()
+        ]
+        if no_default:
+            raise TypeError(
+                f"模板 {func.__module__}.{func.__qualname__} 的参数 "
+                f"{'、'.join(no_default)} 声明了 derived（派生只读值），"
+                f"必须同时给出默认值，如 "
+                f"Field(0.0, label=..., derived=...)"
+            )
         func.__probatrix_template__ = TemplateMeta(
             name=name,
             func=func,
@@ -69,6 +124,7 @@ def template(
             description=description,
             manual=manual,
             accepts_name="name" in inspect.signature(func).parameters,
+            derived=derived,
         )
         return func
 

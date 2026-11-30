@@ -4,7 +4,8 @@
 1. Pydantic 模型 + Field 声明参数（label/unit/choices/group 驱动界面）；
 2. @template 注册计算入口；
 3. Probatrix 写计算书：符号公式 → 代入数值 → check 验算（自动结论表）；
-4. 按牌号查表取强度、按弹性模量选项取值，并用 metric 在批量表显示结果。
+4. 按牌号查表取强度，声明为派生只读值（Field(derived=...)）：选了牌号界面
+   自动带出「自动 215 N/mm²」；弯矩、挠度用 metric 显示在批量表结果列。
 
 计算模型：简支梁、跨中集中力。弯矩用设计值（荷载乘分项系数），
 挠度用标准值（荷载不乘分项系数）。两种荷载的贡献分别计算后叠加。
@@ -23,6 +24,12 @@ DELTA_LIMIT = {"L/150": 150.0, "L/180": 180.0, "L/200": 200.0,
                "L/250": 250.0, "L/300": 300.0, "L/400": 400.0}
 
 
+def f_of_steel(p) -> float:
+    """派生值 f：按牌号查表（界面读数与 calc 取值共用这一处）。"""
+    return STEEL_F[p.steel]
+
+
+
 class GLParams(BaseModel):
     """简支钢梁强度与挠度验算参数。
 
@@ -33,6 +40,11 @@ class GLParams(BaseModel):
     # —— 材料（通用参数，批量时可整组统一设置）——
     steel: str = Field(
         "Q235B", label="钢材牌号", choices=list(STEEL_F), group="材料",
+    )
+    f: float = Field(
+        215.0, label="抗弯强度设计值 f", unit="N/mm²", group="材料",
+        batch_hidden=True, derived=f_of_steel,
+        description="按钢材牌号查表自动带出，不用手填",
     )
     E: str = Field(
         "2.06×10⁵ N/mm²", label="弹性模量 E", choices=list(E_TABLE), group="材料",
@@ -69,7 +81,7 @@ class GLParams(BaseModel):
 @template("简支梁验算", description="GB 50017-2017 弯曲正应力验算 + 简支梁挠度（强度用设计值，挠度用标准值）")
 def calc(p: GLParams) -> Probatrix:
     b = Probatrix(title="简支梁验算")
-    fy = STEEL_F[p.steel]                      # 按牌号查表，用户不用输
+    fy = p.f                                   # 派生只读值：按牌号查表，界面同源
     E = E_TABLE[p.E]                           # 按下拉选项查表
 
     # 单位统一到 N、mm：q(kN/m) 数值等于 N/mm；P(kN) ×1000 → N；L(m) ×1000 → mm
@@ -138,7 +150,6 @@ def calc(p: GLParams) -> Probatrix:
         expr=r"\delta \le [\delta]",
     )
 
-    b.metric("f (N/mm²)", f"{fy:g}")          # 批量表结果列：选牌号即见强度
     b.metric("M (kN·m)", f"{M/1e6:.2f}")      # 弯矩设计值
     b.metric("δ (mm)", f"{delta:.2f}")        # 挠度标准值
     return b

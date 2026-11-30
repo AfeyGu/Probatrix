@@ -235,12 +235,24 @@ def create_app(template_dir: str | Path | None = None, *,
                     "id": it.id, "name": it.name,
                     "template_id": it.template_id,
                     "template_hash": it.template_hash,
-                    "params": it.params, "deps": it.deps,
+                    "params": _drop_derived(it.template_id, it.params),
+                    "deps": it.deps,
                 }
                 for it in ctx.project.items
             ],
             "views": ctx.project.views,
         }
+
+    def _drop_derived(template_id: str, params: dict[str, Any]) -> dict[str, Any]:
+        """工程对外只给「使用者填的参数」：派生只读值当场按当前选择重算，不落盘。
+
+        旧工程里可能存着换表前算死的派生值（如旧保护层 30、当前应取 20）。
+        读工程与回写工程都过这一道，存着的旧值自然被清掉，界面也不会拿它当真。
+        """
+        entry = ctx.loader.entries.get(template_id)
+        if entry is None or not entry.meta.derived:
+            return params
+        return {k: v for k, v in params.items() if k not in entry.meta.derived}
 
     @app.get("/api/project")
     def get_project() -> dict[str, Any]:
@@ -259,7 +271,8 @@ def create_app(template_dir: str | Path | None = None, *,
                 name=it.get("name", ""),
                 template_id=it.get("template_id", ""),
                 template_hash=it.get("template_hash", ""),
-                params=it.get("params", {}),
+                params=_drop_derived(it.get("template_id", ""),
+                                     it.get("params", {})),
                 deps=it.get("deps", {}),
             )
             if it.get("id"):
@@ -284,9 +297,14 @@ def create_app(template_dir: str | Path | None = None, *,
     @app.post("/api/project/load")
     def load_proj(req: PathReq) -> dict[str, Any]:
         try:
-            ctx.project = load_project(req.path)
+            project = load_project(req.path)
         except (ValueError, OSError) as e:  # 坏 JSON/缺字段/文件不存在
             raise HTTPException(400, f"载入工程失败：{e}")
+        # 老工程里存着的派生值（换表前算死的、或当年手填的）当场清掉，
+        # 免得它跟着新工程一路存下去。
+        for it in project.items:
+            it.params = _drop_derived(it.template_id, it.params)
+        ctx.project = project
         return _doc()
 
     # ---- hash 校验 ----------------------------------------------------
@@ -392,7 +410,9 @@ def _katex_inline_assets() -> tuple[str, str, str]:
 def _result_json(r: RunResult) -> dict[str, Any]:
     return {
         "ok": r.ok, "md": r.md, "html": r.html, "checks": r.checks,
-        "metrics": r.metrics, "max_ratio": r.max_ratio, "all_ok": r.all_ok,
+        "metrics": r.metrics, "derived": r.derived,
+        "derived_errors": r.derived_errors,
+        "max_ratio": r.max_ratio, "all_ok": r.all_ok,
         "error_title": r.error_title, "error": r.error,
     }
 

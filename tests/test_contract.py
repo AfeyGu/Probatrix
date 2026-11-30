@@ -28,6 +28,19 @@ class DemoParams(BaseModel):
     note: str = "无元信息的普通字段"
 
 
+def _f_demo(p) -> float:
+    return {"Q235B": 215.0, "Q355B": 305.0}[p.steel]
+
+
+class DerivedParams(BaseModel):
+    """派生只读参数：steel 选完自动带出 f，用户不填。"""
+
+    steel: str = Field("Q235B", label="钢材牌号",
+                       choices=["Q235B", "Q355B"], group="材料")
+    f: float = Field(0.0, label="抗弯强度设计值 f", unit="N/mm²",
+                     group="材料", derived=_f_demo)
+
+
 def test_param_meta_extracts_field_metadata() -> None:
     metas = param_meta(DemoParams)
     assert [m["name"] for m in metas] == [
@@ -45,6 +58,78 @@ def test_param_meta_extracts_field_metadata() -> None:
     assert t_loss["show_if"] == "steel == 'Q235B'"
     # 无 Field 包装的字段也应出现在列表里（label 缺省）
     assert "label" not in note
+
+
+def test_derived_keeps_json_schema_serializable() -> None:
+    """派生函数不进 json_schema_extra：model_json_schema() 仍能正常序列化。"""
+    import json
+
+    schema = DerivedParams.model_json_schema()       # 不可序列化时这里会抛异常
+    json.dumps(schema)
+    assert schema["properties"]["f"]["label"] == "抗弯强度设计值 f"
+    assert "derived" not in schema["properties"]["f"]
+
+
+def test_param_meta_marks_derived() -> None:
+    """派生参数在 schema 里带 derived=True，且函数本身不进 schema（不可 JSON 化）。"""
+    metas = {m["name"]: m for m in param_meta(DerivedParams)}
+    assert metas["f"]["derived"] is True
+    assert "derived" not in metas["steel"]
+    assert metas["f"]["label"] == "抗弯强度设计值 f"
+
+
+def _boom(p) -> float:                            # noqa: ARG001
+    raise ValueError("表里没有这个牌号")
+
+
+class NoTable(BaseModel):
+    """派生函数会抛异常的参数模型（缺表兜底测试用）。"""
+
+    steel: str = Field("Q999", choices=["Q999"])
+    f: float = Field(-1.0, label="抗弯强度设计值 f", unit="N/mm²", derived=_boom)
+
+
+class _BadDerived(BaseModel):
+    steel: str = Field("Q235B", choices=["Q235B"])
+    f: float = Field(label="强度", derived=_f_demo)      # 派生项没给默认值
+
+
+def test_derived_requires_default() -> None:
+    """派生项必须带默认值：它没有输入框，缺值会在校验期直接报错。"""
+    with pytest.raises(TypeError, match="derived"):
+        @template("坏派生")
+        def calc(p: _BadDerived) -> Probatrix:      # noqa: ARG001
+            return Probatrix()
+
+
+def test_derived_computed_and_written_back() -> None:
+    """引擎求值派生项、写回参数实例，计算函数照常 p.f 取值（界面与计算同源）。"""
+    @template("派生模板")
+    def calc(p: DerivedParams) -> Probatrix:
+        return Probatrix().p(f"f={p.f:g}")
+
+    meta = calc.__probatrix_template__
+    assert meta.derived == {"f": _f_demo}
+
+    params = meta.make_params({"steel": "Q355B"})
+    values, errors = meta.apply_derived(params)
+    assert values == {"f": 305.0} and errors == {}
+    assert params.f == 305.0                     # 已写回实例
+    assert "f=305" in meta.run(params).to_markdown()
+
+
+def test_derived_failure_is_isolated() -> None:
+    """派生函数抛异常：该格留空、不写回，计算继续（默认值兜底）。"""
+    @template("坏表模板")
+    def calc(p: NoTable) -> Probatrix:             # noqa: ARG001
+        return Probatrix().p("跑了")
+
+    meta = calc.__probatrix_template__
+    params = meta.make_params({})
+    values, errors = meta.apply_derived(params)
+    assert values == {} and "f" in errors          # 求值失败：该字段跳过并记原因
+    assert params.f == -1.0                       # 保持默认值
+    assert "跑了" in meta.run(params).to_markdown()
 
 
 # ----------------------------------------------------------------------

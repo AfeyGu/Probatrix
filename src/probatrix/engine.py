@@ -27,6 +27,8 @@ class RunResult:
     html: str = ""                              # items 直出的 HTML（预览/导出用）
     checks: list[dict[str, Any]] = field(default_factory=list)   # 供表格/汇总
     metrics: dict[str, Any] = field(default_factory=dict)        # 批量表格附加指标列
+    derived: dict[str, Any] = field(default_factory=dict)        # 派生只读参数（界面读数）
+    derived_errors: dict[str, str] = field(default_factory=dict)  # 求值失败的派生字段（用了默认值）
     max_ratio: float | None = None
     all_ok: bool | None = None
     error_title: str = ""                       # 简短错误标题，如「参数校验失败」
@@ -83,6 +85,8 @@ def run_template(meta: TemplateMeta, params_data: dict[str, Any],
             error_title="参数校验失败",
             error=f"{e.title}\n{e}",
         )
+    # 派生只读参数：求值并写回实例，界面显示与模板 p.该字段 同源
+    derived, derived_errors = meta.apply_derived(params)
     try:
         book = meta.run(params, name=name)
     except ModuleNotFoundError as e:          # 模板依赖未装：给可读指引，不甩原始 traceback
@@ -104,7 +108,10 @@ def run_template(meta: TemplateMeta, params_data: dict[str, Any],
             ),
         )
     try:
-        return RunResult().from_book(book)
+        result = RunResult().from_book(book)
+        result.derived = derived
+        result.derived_errors = derived_errors
+        return result
     except Exception:                           # 鸭子对象缺 checks 等属性：同样不抛
         return RunResult(
             error_title="计算结果读取失败",
