@@ -41,8 +41,13 @@ from pydantic import BaseModel
 from probatrix import Probatrix, Field, template
 
 
+STEEL_F = {"Q235B": 215.0, "Q355B": 305.0}
+
+
 class GLParams(BaseModel):
-    fy: float = Field(215, label="抗弯强度设计值", unit="N/mm²", group="材料", gt=0)
+    steel: str = Field("Q235B", label="钢材牌号", choices=list(STEEL_F), group="材料")
+    f: float = Field(215.0, label="抗弯强度设计值 f", unit="N/mm²", group="材料",
+                     derived=lambda p: STEEL_F[p.steel])    # 选完牌号自动带出，不用填
     Wx: float = Field(1.0e6, label="截面模量", unit="mm³", group="截面", gt=0)
     Mx: float = Field(100, label="弯矩设计值", unit="kN·m", group="荷载")
 
@@ -54,11 +59,11 @@ def calc(p: GLParams) -> Probatrix:
     b.h2("1. 强度验算")
     b.formula(r"\sigma = \dfrac{M_x}{W_x} \le f", cite=("GB 50017-2017", "4.1.1"))
     b.subs(rf"\sigma = {sigma:.1f}\ \mathrm{{N/mm^2}}")
-    b.check("抗弯强度", value=sigma, limit=p.fy, unit="N/mm²", expr=r"\sigma \le f")
+    b.check("抗弯强度", value=sigma, limit=p.f, unit="N/mm²", expr=r"\sigma \le f")
     return b
 ```
 
-`Field` 的元信息直接驱动界面：单件表单、批量表格列、工程文件三处同源。`b.check()` 在正文输出判定行，并在计算书末尾自动汇总「验算结论」表；`b.metric()` 可为批量表格追加结果指标列。`b.markdown(text, base_dir=...)` 可以把 Markdown 正文和本地配图放进计算书。「使用文档」和「图文计算书示例」都用这套方法。
+`Field` 的元信息直接驱动界面：单件表单、批量表格列、工程文件三处同源。`Field(derived=函数)` 把「选牌号自动带出强度」这类只读读数放进表单：值由模板查表算出，引擎回填，用户不用填也不会填错。`b.check()` 在正文输出判定行，并在计算书末尾自动汇总「验算结论」表；`b.metric()` 可为批量表格追加结果指标列。`b.markdown(text, base_dir=...)` 可以把 Markdown 正文和本地配图放进计算书。「使用文档」和「图文计算书示例」都用这套方法。
 
 模板手册按快速开始、参数输入界面、计算与验算、计算书排版组织。可运行示例在 `examples/`。[模板开发指南](docs/manual/02-模板开发指南.md) · [示例目录](examples/)
 
@@ -68,7 +73,7 @@ MVP 已具备：模板加载与刷新、参数声明驱动界面、单项实时�
 批量表格（列显隐 / 统一设置 / Excel 粘贴 / 复制行 / 排序 / 列宽拖动）、
 `.pbproj` 工程读写、模板 hash 校验、自包含 HTML 导出、三套浅色主题。
 
-尚未实现：参数联动与派生（选截面型号自动带截面特性）、Word 导出、依赖模块 hash、模板库集中分发。
+尚未实现：选定型号反查截面特性表、Word 导出、依赖模块 hash、模板库集中分发。
 
 ## 文档
 
