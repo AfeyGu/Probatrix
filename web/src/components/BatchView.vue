@@ -27,6 +27,7 @@ function openUni() {
   const val = {}
   const mixed = []
   for (const p of store.schema?.params || []) {
+    if (p.derived) continue                // 派生只读值：由模板决定，不参与统一设置
     const first = items[0].params[p.name]
     const same = items.every(i => i.params[p.name] === first)
     // 取值不一致时预置空：number 用 null，其余用 ''，应用时跳过
@@ -43,6 +44,7 @@ function applyUni() {
   // 混合且留空的字段保持各行原值（避免用第一行的值悄悄覆盖其他行）
   const patch = {}
   for (const p of store.schema?.params || []) {
+    if (p.derived) continue                // 派生只读值：不写回参数
     const v = uni.value[p.name]
     if (isMixed(p) && (v === '' || v == null)) continue
     patch[p.name] = v
@@ -55,11 +57,30 @@ function applyUni() {
 // ---- 列显隐 ----
 const colVisible = ref(false)
 
+// 统一设置只列能填/能选的参数（派生只读值由模板决定，不在此列）
+const usableParams = computed(
+  () => (store.schema?.params || []).filter(p => !p.derived))
+
 function cellType(p) {
+  if (p.derived) return 'derived'          // 派生只读列：只显示，不可编辑
   if (p.choices) return 'select'
   if (p.type === 'float' || p.type === 'int') return 'number'
   if (p.type === 'bool') return 'switch'
   return 'text'
+}
+
+/** 派生求值失败的字段：该行用的是参数默认值，不是查表结果 */
+function derivedFailed(row, p) {
+  return !!store.results[row.id]?.derived_errors?.[p.name]
+}
+
+/** 派生只读值的显示文本（来自该行结果，未算出时显示 —） */
+function derivedText(row, p) {
+  const v = store.results[row.id]?.derived?.[p.name]
+  if (v == null) return '—'
+  return typeof v === 'number'
+    ? (Number.isInteger(v) ? String(v) : String(Number(v.toFixed(2))))
+    : String(v)
 }
 
 // ---- Excel 粘贴：TSV → 可见参数列，行数不够自动补行 ----
@@ -70,31 +91,35 @@ function onPaste(e) {
   if (!lines.length) return
   e.preventDefault()
 
-  const params = cols.value.map(p => p.name)
-  const coerce = (v, p) => {
-    if (cellType(p) === 'number') { const n = Number(v); return Number.isNaN(n) ? v : n }
-    return v.trim()
+  // 粘贴按当前可见列的位置对齐；派生只读列占着位置但不写入
+  // （勾回来只是用来看，写进参数也会被模板按当前选择覆盖）
+  const fields = cols.value.map(p => ({
+    name: p.name,
+    derived: p.derived === true,
+    coerce: cellType(p) === 'number'
+      ? v => { const n = Number(v); return Number.isNaN(n) ? v : n }
+      : v => v.trim(),
+  }))
+  const write = (item, cells) => {
+    fields.forEach((f, j) => {
+      if (cells[j] === undefined || f.derived) return
+      item.params[f.name] = f.coerce(cells[j])
+    })
   }
   let appended = 0
   lines.forEach((line, i) => {
     const cells = line.split('\t')
-    let item = items.value[i]
+    const item = items.value[i]
     if (!item) {
       addItem(templateId.value).then(created => {
         if (!created) return
-        params.forEach((name, j) => {
-          if (cells[j] !== undefined) created.params[name] = coerce(cells[j], cols.value[j])
-        })
+        write(created, cells)
         scheduleRun(created.id)
       })
       appended++
       return
     }
-    cells.forEach((cell, j) => {
-      if (j < params.length && cols.value[j]) {
-        item.params[params[j]] = coerce(cell, cols.value[j])
-      }
-    })
+    write(item, cells)
     scheduleRun(item.id)
   })
   ElMessage.success(`粘贴 ${lines.length} 行${appended ? `（新增 ${appended} 行）` : ''}，开始重算`)
@@ -191,7 +216,15 @@ async function onExportRowMd(row) {
           {{ p.label || p.name }}<span v-if="p.unit" class="unit">{{ p.unit }}</span>
         </template>
         <template #default="{ row }">
-          <el-select v-if="cellType(p) === 'select'" v-model="row.params[p.name]"
+          <span v-if="cellType(p) === 'derived'" class="derived-cell">
+            <span class="derived-val">{{ derivedText(row, p) }}</span>
+            <span class="derived-tag"
+                  :class="{ warn: derivedFailed(row, p) }"
+                  :title="derivedFailed(row, p) ? '自动取值失败，本次计算用了默认值' : '由前面的选择自动带出'">
+              {{ derivedFailed(row, p) ? '默认值' : '自动' }}
+            </span>
+          </span>
+          <el-select v-else-if="cellType(p) === 'select'" v-model="row.params[p.name]"
                      size="small" @change="scheduleRun(row.id)">
             <el-option v-for="c in p.choices" :key="c" :value="c" :label="c" />
           </el-select>
@@ -257,7 +290,7 @@ async function onExportRowMd(row) {
       <div v-if="mixedNames.length" class="uni-hint">
         标 <span class="mixed-mark">＊</span> 的参数各行取值不同：留空则保持各行原值，填入/选择后应用即统一该列。
       </div>
-      <div v-for="p in store.schema?.params || []" :key="p.name" class="field">
+      <div v-for="p in usableParams" :key="p.name" class="field">
         <div class="field-label">
           {{ p.label || p.name }}<span v-if="isMixed(p)" class="mixed-mark">＊</span><span v-if="p.unit" class="unit">（{{ p.unit }}）</span>
         </div>
@@ -314,6 +347,18 @@ async function onExportRowMd(row) {
 .ok { color: var(--cb-ok); }
 .over { color: var(--cb-bad); }
 .col-row { margin-bottom: 4px; }
+/* 派生只读列（自动带出的值）：纯读数，不给输入框 */
+.derived-cell { display: inline-flex; align-items: center; gap: 6px; }
+.derived-val {
+  font-family: var(--cb-font-num); font-variant-numeric: tabular-nums;
+  font-size: 13px; color: var(--cb-text);
+}
+.derived-tag {
+  font-size: 11px; line-height: 16px; padding: 0 5px; flex: none;
+  border-radius: var(--cb-r-pill); color: var(--cb-text-3);
+  background: rgba(15, 34, 64, .06);
+}
+.derived-tag.warn { color: var(--cb-warn); background: rgba(154, 103, 0, .10); }
 .tip-pre { max-height: 220px; overflow: auto; font-size: 11px; }
 .uni-hint { font-size: 12px; color: var(--cb-text-3); line-height: 1.6;
             margin-bottom: 12px; padding: 8px 10px;

@@ -25,6 +25,28 @@ watch(groups, g => { openGroups.value = g.map(x => x.name) }, { immediate: true 
 const result = computed(() => store.results[item.value?.id] ?? null)
 const running = computed(() => item.value && store.runningIds.has(item.value.id))
 
+/** 派生只读参数：值由模板计算（结果里带回），界面不给输入框 */
+function isDerived(p) { return p.derived === true }
+function derivedText(p) {
+  const v = result.value?.derived?.[p.name]
+  if (v == null) return '—'
+  if (typeof v === 'number') {
+    // 强度、厚度这类工程数值：整数位全显示，小数最多两位，去掉无意义的尾零
+    return Number.isInteger(v) ? String(v) : String(Number(v.toFixed(2)))
+  }
+  return String(v)
+}
+function derivedTip(p) {
+  const err = result.value?.derived_errors?.[p.name]
+  if (err) return `自动取值失败，本次计算用了默认值：${err}`
+  return p.description || '由前面的选择自动带出，不用填写'
+}
+
+/** 派生求值失败的字段：读数标「默认值」，别让人以为这就是查表结果 */
+function derivedFailed(p) {
+  return !!result.value?.derived_errors?.[p.name]
+}
+
 // ---- 预览渲染：run 返回的 html(直通管线) → KaTeX ----
 const previewHtml = ref('')
 const previewEl = ref(null)
@@ -132,7 +154,16 @@ function rowsOf(params) {
                 {{ p.label || p.name }}
                 <span v-if="p.unit" class="unit">（{{ p.unit }}）</span>
               </div>
-              <el-select v-if="controlType(p) === 'select'"
+              <!-- 派生只读值：看起来就是读数，不是坏掉的输入框 -->
+              <el-tooltip v-if="isDerived(p)" :content="derivedTip(p)" placement="top">
+                <div class="derived">
+                  <span class="derived-val">{{ derivedText(p) }}</span>
+                  <span class="derived-tag" :class="{ warn: derivedFailed(p) }">
+                    {{ derivedFailed(p) ? '默认值' : '自动' }}
+                  </span>
+                </div>
+              </el-tooltip>
+              <el-select v-else-if="controlType(p) === 'select'"
                          v-model="item.params[p.name]" @change="onChanged">
                 <el-option v-for="c in p.choices" :key="c" :value="c" :label="c" />
               </el-select>
@@ -176,6 +207,27 @@ function rowsOf(params) {
 .field-label { font-size: 13px; color: var(--cb-text-2); margin-bottom: 4px; }
 .unit { color: var(--cb-text-3); font-size: 12px; }
 .num { width: 100%; }
+/* 派生只读读数：与输入框同宽同高同半径，但去边框、浅底——一眼看出是读数不是输入框 */
+.derived {
+  display: flex; align-items: center; gap: 6px;
+  height: 32px; padding: 0 10px; box-sizing: border-box;
+  background: var(--cb-hover);
+  border: 1px solid transparent;               /* 与输入框等宽等高，但不画边 */
+  border-radius: var(--cb-r-ctl); corner-shape: squircle;
+  cursor: default;
+}
+.derived-val {
+  flex: 1; min-width: 0;
+  font-family: var(--cb-font-num); font-variant-numeric: tabular-nums;
+  font-size: 13px; color: var(--cb-text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.derived-tag {
+  flex: none; font-size: 11px; line-height: 16px; padding: 0 6px;
+  border-radius: var(--cb-r-pill); color: var(--cb-text-3);
+  background: rgba(15, 34, 64, .06);
+}
+.derived-tag.warn { color: var(--cb-warn); background: rgba(154, 103, 0, .10); }
 /* 预览：纸是纸——白底黑白衬线、2px 直角，不进玻璃体系（排版样式来自 /api/doc.css） */
 .doc-paper {
   max-width: 794px; margin: 0 auto;

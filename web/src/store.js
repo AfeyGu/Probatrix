@@ -172,7 +172,9 @@ export async function addItem(templateId) {
 
   const count = itemsOf(templateId).length + 1
   const params = {}
-  for (const p of schema.params) params[p.name] = p.default
+  // 派生只读值不进工程文件：它由模板按当前选择算出来。
+  // 存了旧值，模板换表后那份数会留在工程里误导人。
+  for (const p of schema.params) if (!p.derived) params[p.name] = p.default
   const item = {
     id: crypto.randomUUID().replace(/-/g, '').slice(0, 12),
     name: defaultItemName(templateId, count),
@@ -300,8 +302,11 @@ export function applyToAll(templateId, fields) {
 export function hiddenCols(templateId) {
   const saved = store.project.views[templateId]?.hidden_cols
   if (saved) return saved
-  // 未保存过列配置：用声明里的默认隐藏标记（batch_hidden，或带 show_if 的条件参数）
-  return (store.schema?.params ?? []).filter(p => p.batch_hidden || p.show_if).map(p => p.name)
+  // 未保存过列配置：用声明里的默认隐藏标记
+  // （batch_hidden、带 show_if 的条件参数、派生只读值——它们不用逐行填）
+  return (store.schema?.params ?? [])
+    .filter(p => p.batch_hidden || p.show_if || p.derived)
+    .map(p => p.name)
 }
 
 export function toggleCol(templateId, name, visible) {
