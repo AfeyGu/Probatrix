@@ -12,6 +12,12 @@
     POST   /api/project/new              新建工程
     POST   /api/project/save             保存到 .pbproj
     POST   /api/project/load             从 .pbproj 载入
+    GET    /api/agent                    桌面编辑状态
+    POST   /api/agent/requests           申请当前工程编辑权
+    POST   /api/agent/approve|revoke      桌面窗口批准或收回编辑权
+    POST   /api/agent/finish             标记 Agent 任务已完成
+    POST   /api/agent/items              Agent 批量加项并计算
+    PATCH  /api/agent/items/{id}         Agent 修改单项并重算
     GET    /api/hash-check               工程内模板 hash 与当前文件比对（失效提示）
     GET    /api/doc.css                  计算书文档排版 CSS（前端预览用）
     POST   /api/export/html              html → 自包含 HTML（KaTeX + 打印样式）
@@ -21,25 +27,30 @@ from __future__ import annotations
 
 import base64
 import html
+import json
+import logging
 import re
 import webbrowser
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel as APIModel
 
+from .agent import AgentSession, EditApplication, EditDecision, EditRequest, ItemBatch, ItemEdit, agent_params
 from .docstyle import DOC_CSS
 from .engine import RunResult, run_template
 from .fields import param_meta
-from .loader import TemplateLoader, file_hash
-from .project import Project, load_project, new_project, save_project
+from .loader import TemplateEntry, TemplateLoader, file_hash
+from .project import CalcItem, Project, load_project, new_project, save_project
 
 __all__ = ["create_app", "AppContext", "DESKTOP_HOST"]
 
@@ -99,8 +110,9 @@ class AppContext:
 
     loader: TemplateLoader
     project: Project = field(default_factory=new_project)
+    project_lock: RLock = field(default_factory=RLock)
 
-    def ensure_template(self, template_id: str):
+    def ensure_template(self, template_id: str) -> TemplateEntry:
         entry = self.loader.entries.get(template_id)
         if entry is None:
             raise HTTPException(404, f"模板不存在：{template_id}")
@@ -114,17 +126,23 @@ class RunReq(APIModel):
     template_id: str
     params: dict[str, Any] = {}
     name: str = ""
+    strict: bool = False
 
 
 class BatchReq(APIModel):
     template_id: str
     items: list[RunReq]
+    strict: bool = False
 
 
 class ProjectDoc(APIModel):
     name: str = "未命名工程"
     items: list[dict[str, Any]] = []
     views: dict[str, Any] = {}
+
+
+class ApproveEdit(EditDecision):
+    project: ProjectDoc
 
 
 class PathReq(APIModel):
@@ -141,13 +159,9 @@ class ExportReq(APIModel):
 # ----------------------------------------------------------------------
 # 应用工厂
 # ----------------------------------------------------------------------
-def create_app(template_dir: str | Path | None = None, *,
-               desktop: bool = False) -> FastAPI:
-    """应用工厂：浏览器/CLI 与桌面宿主（probatrix.desktop）共用同一套路由。
-
-    desktop=True 只改服务面配置，不动任何 API 契约：页面与 /api 同源，因此不留
-    Vite 开发用的跨来源放行；HTTP Host 只接受回环 IPv4（宿主端口由系统分配，故不限端口）。
-    """
+def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
+               agent_session: AgentSession | None = None) -> FastAPI:
+    """浏览器和桌面宿主共用计算路由，桌面宿主传入本次运行的 Agent 会话。"""
     app = FastAPI(title="Probatrix API", version="0.1.0")
     if desktop:
         app.add_middleware(TrustedHostMiddleware,
@@ -164,9 +178,13 @@ def create_app(template_dir: str | Path | None = None, *,
     ctx.loader.scan()
     app.state.ctx = ctx
 
+    def _show_diagnostics(request: Request) -> bool:
+        return agent_session is None or agent_session.is_controller(request)
+
     # ---- 模板 --------------------------------------------------------
     @app.get("/api/templates")
-    def list_templates() -> dict[str, Any]:
+    def list_templates(request: Request) -> dict[str, Any]:
+        diagnostics = _show_diagnostics(request)
         return {
             "templates": [
                 {
@@ -181,18 +199,24 @@ def create_app(template_dir: str | Path | None = None, *,
                 for e in ctx.loader.entries.values()
             ],
             "errors": [
-                {"file": str(err.file), "error": err.error}
+                {"file": str(err.file) if diagnostics else err.file.name,
+                 "error": err.error if diagnostics else "模板加载失败，请在桌面窗口查看详情"}
                 for err in ctx.loader.errors
             ],
         }
 
     @app.post("/api/templates/refresh")
-    def refresh_templates() -> dict[str, Any]:
-        try:
-            ctx.loader.scan()
-        except FileNotFoundError as e:      # 模板目录被删/改名：可读报错而非 500
-            raise HTTPException(400, str(e))
-        return list_templates()
+    def refresh_templates(request: Request) -> dict[str, Any]:
+        with ctx.project_lock:
+            if agent_session is not None:
+                agent_session.require_human(request)
+            try:
+                ctx.loader.scan()
+            except FileNotFoundError as e:      # 模板目录被删/改名：可读报错而非 500
+                raise HTTPException(400, str(e))
+            if agent_session is not None:
+                agent_session.results.clear()
+            return list_templates(request)
 
     @app.get("/api/templates/{template_id}/schema")
     def template_schema(template_id: str) -> dict[str, Any]:
@@ -210,25 +234,35 @@ def create_app(template_dir: str | Path | None = None, *,
 
     # ---- 计算 --------------------------------------------------------
     @app.post("/api/run")
-    def run(req: RunReq) -> dict[str, Any]:
+    def run(req: RunReq, request: Request) -> dict[str, Any]:
         entry = ctx.ensure_template(req.template_id)
-        result = run_template(entry.meta, req.params, name=req.name)
-        return _result_json(result)
+        params = req.params
+        if req.strict:
+            params = agent_params(entry.meta, params, req.name or req.template_id)
+        result = run_template(entry.meta, params, name=req.name)
+        return _result_json(result, diagnostics=_show_diagnostics(request))
 
     @app.post("/api/run-batch")
-    def run_batch(req: BatchReq) -> dict[str, Any]:
+    def run_batch(req: BatchReq, request: Request) -> dict[str, Any]:
         entry = ctx.ensure_template(req.template_id)
-        return {
-            "results": [
-                {"id": it.name or str(i), **_result_json(
-                    run_template(entry.meta, it.params, name=it.name))}
-                for i, it in enumerate(req.items)
-            ],
-        }
+        diagnostics = _show_diagnostics(request)
+        results = []
+        for i, item in enumerate(req.items):
+            params = item.params
+            if req.strict or item.strict:
+                params = agent_params(entry.meta, params, item.name or f"第 {i + 1} 项")
+            result = run_template(entry.meta, params, name=item.name)
+            results.append({"id": item.name or str(i), **_result_json(result, diagnostics=diagnostics)})
+        return {"results": results}
 
     # ---- 工程 --------------------------------------------------------
-    def _doc() -> dict[str, Any]:
-        return {
+    def _agent_status() -> dict[str, Any]:
+        if agent_session is None:
+            return {"enabled": False}
+        return agent_session.status(ctx.project.name)
+
+    def _doc(include_results: bool = False, *, diagnostics: bool = True) -> dict[str, Any]:
+        doc = {
             "name": ctx.project.name,
             "items": [
                 {
@@ -242,6 +276,12 @@ def create_app(template_dir: str | Path | None = None, *,
             ],
             "views": ctx.project.views,
         }
+        if agent_session is not None:
+            doc["agent"] = _agent_status()
+            if include_results:
+                doc["results"] = {item_id: _result_json(result, diagnostics=diagnostics)
+                                  for item_id, result in agent_session.results.items()}
+        return doc
 
     def _drop_derived(template_id: str, params: dict[str, Any]) -> dict[str, Any]:
         """工程对外只给「使用者填的参数」：派生只读值当场按当前选择重算，不落盘。
@@ -254,18 +294,8 @@ def create_app(template_dir: str | Path | None = None, *,
             return params
         return {k: v for k, v in params.items() if k not in entry.meta.derived}
 
-    @app.get("/api/project")
-    def get_project() -> dict[str, Any]:
-        return _doc()
-
-    @app.put("/api/project")
-    def put_project(doc: ProjectDoc) -> dict[str, Any]:
-        proj = Project(
-            name=doc.name,
-            items=[],
-            views=doc.views,
-        )
-        from .project import CalcItem
+    def _project_from_doc(doc: ProjectDoc) -> Project:
+        proj = Project(name=doc.name, views=doc.views)
         for it in doc.items:
             item = CalcItem(
                 name=it.get("name", ""),
@@ -278,34 +308,172 @@ def create_app(template_dir: str | Path | None = None, *,
             if it.get("id"):
                 item.id = it["id"]          # 保留前端已有 id，否则用新生成
             proj.items.append(item)
-        ctx.project = proj
-        return _doc()
+        return proj
+
+    def _set_project(project: Project, *, new_identity: bool = False) -> None:
+        if agent_session is not None:
+            if new_identity:
+                agent_session.replace_project()
+            else:
+                previous = {item.id: item for item in ctx.project.items}
+                agent_session.results = {
+                    item.id: agent_session.results[item.id] for item in project.items
+                    if item.id in agent_session.results and item == previous.get(item.id)
+                }
+            agent_session.revision += 1
+        ctx.project = project
+
+    @app.get("/api/project")
+    def get_project(request: Request, include_results: bool = False) -> dict[str, Any]:
+        with ctx.project_lock:
+            return _doc(include_results, diagnostics=_show_diagnostics(request))
+
+    @app.put("/api/project")
+    def put_project(doc: ProjectDoc, request: Request, replace_project: bool = False) -> dict[str, Any]:
+        with ctx.project_lock:
+            if agent_session is not None:
+                agent_session.require_human(request)
+            _set_project(_project_from_doc(doc), new_identity=replace_project)
+            return _doc()
 
     @app.post("/api/project/new")
-    def new_proj(doc: ProjectDoc | None = None) -> dict[str, Any]:
-        ctx.project = new_project((doc or ProjectDoc()).name)
-        return _doc()
+    def new_proj(request: Request, doc: ProjectDoc | None = None) -> dict[str, Any]:
+        with ctx.project_lock:
+            if agent_session is not None:
+                agent_session.require_human(request)
+            _set_project(new_project((doc or ProjectDoc()).name), new_identity=True)
+            return _doc()
 
     @app.post("/api/project/save")
-    def save_proj(req: PathReq) -> dict[str, Any]:
-        try:
-            path = save_project(ctx.project, req.path)
-        except OSError as e:                # 目录不存在/无权限：可读报错而非 500
-            raise HTTPException(400, f"保存工程失败：{e}")
-        return {"saved": str(path)}
+    def save_proj(req: PathReq, request: Request) -> dict[str, Any]:
+        with ctx.project_lock:
+            if agent_session is not None:
+                agent_session.require_human(request)
+            try:
+                path = save_project(ctx.project, req.path)
+            except OSError as error:
+                raise HTTPException(400, f"保存工程失败：{error}") from error
+            return {"saved": str(path)}
 
     @app.post("/api/project/load")
-    def load_proj(req: PathReq) -> dict[str, Any]:
-        try:
-            project = load_project(req.path)
-        except (ValueError, OSError) as e:  # 坏 JSON/缺字段/文件不存在
-            raise HTTPException(400, f"载入工程失败：{e}")
-        # 老工程里存着的派生值（换表前算死的、或当年手填的）当场清掉，
-        # 免得它跟着新工程一路存下去。
-        for it in project.items:
-            it.params = _drop_derived(it.template_id, it.params)
-        ctx.project = project
-        return _doc()
+    def load_proj(req: PathReq, request: Request) -> dict[str, Any]:
+        with ctx.project_lock:
+            if agent_session is not None:
+                agent_session.require_human(request)
+            try:
+                project = load_project(req.path)
+            except (ValueError, OSError) as error:
+                raise HTTPException(400, f"载入工程失败：{error}") from error
+            for item in project.items:
+                item.params = _drop_derived(item.template_id, item.params)
+            _set_project(project, new_identity=True)
+            return _doc()
+
+    # ---- 桌面 Agent 编辑 ------------------------------------------------
+    @app.get("/api/agent")
+    def agent_status() -> dict[str, Any]:
+        with ctx.project_lock:
+            return _agent_status()
+
+    if agent_session is not None:
+        session = agent_session
+
+        @app.post("/api/agent/requests", status_code=201)
+        def request_edit(req: EditApplication) -> dict[str, str]:
+            with ctx.project_lock:
+                if req.project_id != session.project_id:
+                    raise HTTPException(409, "当前工程已切换，请重新读取工程信息")
+                if session.pending or session.active:
+                    raise HTTPException(409, "当前工程已有 Agent 申请或授权")
+                session.pending = EditRequest(req.name.strip() or "Agent")
+                return {"request_id": session.pending.id, "token": session.pending.token}
+
+        @app.post("/api/agent/approve")
+        def approve_edit(req: ApproveEdit, request: Request) -> dict[str, Any]:
+            with ctx.project_lock:
+                session.require_human(request)
+                if session.pending is None or session.pending.id != req.request_id:
+                    raise HTTPException(409, "编辑申请已失效")
+                # 先保存桌面草稿，再切换写入者。保存与授权共用同一把锁。
+                _set_project(_project_from_doc(req.project))
+                session.active, session.pending = session.pending, None
+                return _doc(include_results=True)
+
+        @app.post("/api/agent/revoke")
+        def revoke_edit(req: EditDecision, request: Request) -> dict[str, Any]:
+            with ctx.project_lock:
+                session.require_controller(request)
+                if session.active is not None and session.active.id == req.request_id:
+                    session.active = None
+                    session.revision += 1
+                elif session.pending is not None and session.pending.id == req.request_id:
+                    session.pending = None
+                else:
+                    raise HTTPException(409, "编辑申请或授权已失效")
+                return _doc(include_results=True)
+
+        @app.post("/api/agent/finish")
+        def finish_agent(request: Request) -> dict[str, Any]:
+            with ctx.project_lock:
+                session.require_agent(request).completed = True
+                return _agent_status()
+
+        @app.post("/api/agent/items", status_code=201)
+        def add_agent_items(req: ItemBatch, request: Request) -> dict[str, Any]:
+            with ctx.project_lock:
+                session.require_agent(request)
+                entry = ctx.ensure_template(req.template_id)
+            items = []
+            for row in req.items:
+                params = agent_params(entry.meta, {**req.shared, **row.params}, row.name)
+                item = CalcItem(name=row.name, template_id=req.template_id,
+                                template_hash=entry.hash, params=params)
+                if row.id is not None:
+                    item.id = row.id
+                items.append(item)
+            ids = {item.id for item in items}
+            if len(ids) != len(items):
+                raise HTTPException(422, "同一批次的计算项 ID 重复")
+            results = [_calculate_agent_item(entry, item) for item in items]
+            with ctx.project_lock:
+                session.require_agent(request)
+                if ids.intersection(item.id for item in ctx.project.items):
+                    raise HTTPException(409, "计算项 ID 已存在，请读取当前工程确认")
+                ctx.project.items.extend(items)
+                session.results.update((item.id, result) for item, result in zip(items, results))
+                session.revision += 1
+                return {
+                    "items": [_item_summary(item, result) for item, result in zip(items, results)],
+                    "revision": session.revision,
+                }
+
+        @app.patch("/api/agent/items/{item_id}")
+        def edit_agent_item(item_id: str, req: ItemEdit, request: Request) -> dict[str, Any]:
+            with ctx.project_lock:
+                session.require_agent(request)
+                matches = [item for item in ctx.project.items if item.id == item_id]
+                if not matches:
+                    raise HTTPException(404, "计算项不存在")
+                if len(matches) > 1:
+                    raise HTTPException(409, "工程内有重复 ID，无法确定要修改的计算项")
+                original = matches[0]
+                entry = ctx.ensure_template(original.template_id)
+                previous = _drop_derived(original.template_id, original.params)
+            name = original.name if req.name is None else req.name
+            params = agent_params(entry.meta, req.params, name, previous=previous)
+            changed = replace(original, name=name, params=params, template_hash=entry.hash)
+            result = _calculate_agent_item(entry, changed)
+            with ctx.project_lock:
+                session.require_agent(request)
+                for index, item in enumerate(ctx.project.items):
+                    if item is original:
+                        ctx.project.items[index] = changed
+                        break
+                else:
+                    raise HTTPException(409, "计算项在试算期间已更新，请重新读取后修改")
+                session.results[item_id] = result
+                session.revision += 1
+                return {"item": _item_summary(changed, result), "revision": session.revision}
 
     # ---- hash 校验 ----------------------------------------------------
     @app.get("/api/hash-check")
@@ -407,13 +575,46 @@ def _katex_inline_assets() -> tuple[str, str, str]:
             (k / "contrib" / "auto-render.min.js").read_text(encoding="utf-8"))
 
 
-def _result_json(r: RunResult) -> dict[str, Any]:
+def _calculate_agent_item(entry: TemplateEntry, item: CalcItem) -> RunResult:
+    result = run_template(entry.meta, item.params, name=item.name)
+    if not result.ok:
+        detail = _trial_error(result)
+        raise HTTPException(422, f"{item.name}：{result.error_title}。{detail}")
+    # 确保快照和计算结果可经 JSON 返回，再提交整批工程变更。
+    try:
+        json.dumps(jsonable_encoder((item.params, _result_json(result))), allow_nan=False)
+    except (ValueError, TypeError) as error:
+        raise HTTPException(422, f"{item.name}：参数或计算结果含无法保存的数值") from error
+    return result
+
+
+def _item_summary(item: CalcItem, result: RunResult) -> dict[str, Any]:
+    return {
+        "id": item.id, "name": item.name, "ok": result.ok,
+        "all_ok": result.all_ok, "max_ratio": result.max_ratio,
+        "checks": result.checks, "metrics": result.metrics,
+    }
+
+
+def _trial_error(result: RunResult) -> str:
+    if result.ok or result.error_title == "参数校验失败":
+        return result.error
+    logging.getLogger(__name__).warning("模板试算失败：%s\n%s", result.error_title, result.error)
+    if result.error_title == "缺少依赖":
+        return "请检查模板所需的依赖，或在桌面窗口查看详情。"
+    return "请检查计算参数，或在桌面窗口查看详情。"
+
+
+def _result_json(r: RunResult, *, diagnostics: bool = True) -> dict[str, Any]:
+    derived_errors = r.derived_errors
+    if not diagnostics:
+        derived_errors = dict.fromkeys(derived_errors, "自动取值失败，本次计算使用默认值")
     return {
         "ok": r.ok, "md": r.md, "html": r.html, "checks": r.checks,
         "metrics": r.metrics, "derived": r.derived,
-        "derived_errors": r.derived_errors,
+        "derived_errors": derived_errors,
         "max_ratio": r.max_ratio, "all_ok": r.all_ok,
-        "error_title": r.error_title, "error": r.error,
+        "error_title": r.error_title, "error": r.error if diagnostics else _trial_error(r),
     }
 
 
