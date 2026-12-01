@@ -35,6 +35,22 @@ Windows 桌面入口（src-tauri/）
   → 主界面挂载自绘顶栏后隐藏系统标题栏，仅当前主 WebView 与本次回环地址可调用窗口操作
   → 关窗关闭 stdin 管道，通知 Python 正常停机
 
+桌面 Agent 协作（agent.py + server.py 的 /api/agent）
+  → desktop.py 起手建 AgentSession（instance_id / controller_token / project_id / revision）：
+     controller_token 只经就绪行 stdout 给宿主、再经主 WebView 地址 fragment 进页面；
+     公开登记 %LOCALAPPDATA%/Probatrix/instances/<instance_id>.json 只有 url/instance_id/pid（无凭据，退出即删）
+  → Agent：GET /api/agent 读 project_id → POST /api/agent/requests 得 request_id+token →
+     轮询 GET 等 active.id → 写操作带 Authorization: Bearer <token>（不带 revision，提交时复核会话 token）
+     POST /api/agent/items 整批加项（shared+各项 params 合成完整参数，锁内复核 id 未被占用；
+     任一项失败整批不入库）、PATCH /api/agent/items/{id} 改参重算（锁内复核被改项未被替换）、
+     POST /api/agent/finish 只标记完成（工程仍只读，等人工收回）
+  → 人：申请（POST /api/agent/requests）本身不需要凭据，只是排队等人点头；放行/拒绝与
+     工程写操作要控制器凭据，其中人写工程、审批另带当前 revision（不符 409）；
+     「允许编辑」= 草稿与授权同一把锁里原子提交（不动 .pbproj），持权期间界面只读
+     （参数可复制、预览与导出可用、写操作置灰），「收回编辑权」才拿回最新工程，人再自己保存
+  → 诊断只给人：/api/templates、/api/run(-batch)、GET /api/project 无控制器凭据时把模板 traceback、
+     加载报错路径换成摘要；窗口/日志留全文
+
 模板入口（examples/gl.py 或 examples/steel_report/template.py）
   → loader.py    目录扫描，importlib 导入（报错隔离到 errors，不打断其他文件），
                  收集 __probatrix_template__ 标记，填 template_id = "文件名或子目录名.函数名"，算入口的 sha256；
@@ -48,6 +64,7 @@ Windows 桌面入口（src-tauri/）
                  metric(name, 值)：批量表格附加指标列（不进正文，随 RunResult.metrics 到前端动态成列）
   → server.py    FastAPI：/api/templates、/api/run(-batch)（响应含 html）、/api/project、
                  /api/hash-check、/api/export/html（收前端拼好的 html）、/api/doc.css；
+                 桌面形态另有 /api/agent（见上方「桌面 Agent 协作」）；
                  静态托管 src/probatrix/web
   → web/ (Vue3)  store.js 单一状态源；参数变更防抖 300ms 自动重算；工程 800ms 防抖回写服务端
                  （刷新页面不丢）；预览直接用 run 返回的 html（KaTeX 扫描）；导出：HTML 走
@@ -73,6 +90,7 @@ Windows 桌面入口（src-tauri/）
   `examples/` 放模板，`docs/manual/` 是随包分发的用户手册（其余 `docs/` 子目录不进发行物）。wheel 供构建时安装进包内 Python。
   目标机需装 WebView2，解压即可离线使用内置示例。日志及 WebView2 缓存保存在本机应用数据目录。
 - **契约是产品核心**：模板作者只 import `Probatrix / Field / template` 三个名字（`src/probatrix/__init__.py`）。参数声明的 `label/unit/choices/group/batch_hidden/row/show_if/derived` 同时驱动前端表单、批量表格列、.pbproj 三处——改契约要三处一起考虑（batch_hidden：批量表格默认隐藏列，可在「列显隐」勾回；row：声明相邻且同标记的参数在单件表单并排一行；show_if：条件显隐小表达式，不满足时表单隐藏但值保留，批量侧降级为默认隐藏列——它只是界面提示，开关想改变计算需模板计算里自己分支；derived：只读派生值，引擎执行前求值并写回参数实例，界面显示与模板 `p.该参数` 同源，不进 .pbproj、不进统一设置与 Excel 粘贴、批量默认隐藏列）。
+- **编辑权是唯一入口**：桌面形态同一时刻只有一个编辑者（`agent.py` 的 `AgentSession`）。人的写操作要桌面窗口的控制器凭据 + 当前 `revision`；Agent 要一次人工放行的 token。放行时草稿与授权在同一把锁里原子提交（只改内存工程，不碰 `.pbproj`）；Agent 持权期间人的写操作与写入口一律 409，界面只读。Agent 端点只给一句话错误摘要，traceback 只留给人。细节见 `docs/架构全景.md` §6。
 - **模板内部统一 SI 基本单位**，`Field(unit=...)` 只管展示换算；不做自动单位引擎。
 - **统一设置是批量赋值操作**：每行 params 始终存完整值，无隐藏状态。
 - **hash 只覆盖模板主文件**，`deps` 字段为依赖模块（如 Hsteel.py）预留。

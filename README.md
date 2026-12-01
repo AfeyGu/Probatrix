@@ -30,6 +30,11 @@ probatrix serve --templates examples
 
 界面操作、批量表格、导出选项与常见问题见 **[docs/manual/01-使用说明.md](docs/manual/01-使用说明.md)**。
 
+桌面版还能和本机的自动化脚本协作：脚本（AI 助手、自写 Python 都算）申请编辑当前工程，你在顶栏点一次「允许编辑」，
+它就能把参数成批写进来并算好；期间界面只读（参数可复制、预览和导出照常），点「收回编辑权」后工程连同它的改动
+一起回到你手上，再由你保存 `.pbproj`。接入方式与完整示例见
+**[docs/manual/07-Agent批量计算.md](docs/manual/07-Agent批量计算.md)**（仅桌面版，浏览器版没有这项协作）。
+
 ## 写一个计算模板
 
 第一次写模板，可以先复制软件自带的钢梁示例，改名字并跑出自己的计算书。[模板快速开始](docs/manual/03-模板快速开始.md)
@@ -71,7 +76,8 @@ def calc(p: GLParams) -> Probatrix:
 
 MVP 已具备：模板加载与刷新、参数声明驱动界面、单项实时预览（与导出同源排版）、
 批量表格（列显隐 / 统一设置 / Excel 粘贴 / 复制行 / 排序 / 列宽拖动）、
-`.pbproj` 工程读写、模板 hash 校验、自包含 HTML 导出、三套浅色主题。
+`.pbproj` 工程读写、模板 hash 校验、自包含 HTML 导出、三套浅色主题，
+桌面版与 Agent 的编辑权交接（人工放行一次，脚本整批写入）。
 
 尚未实现：选定型号反查截面特性表、Word 导出、依赖模块 hash、模板库集中分发。
 
@@ -80,6 +86,7 @@ MVP 已具备：模板加载与刷新、参数声明驱动界面、单项实时�
 | 我想… | 看这里 |
 |---|---|
 | 装软件、出计算书 | [docs/manual/01-使用说明.md](docs/manual/01-使用说明.md) |
+| 让本机脚本（Agent）批量填参数 | [docs/manual/07-Agent批量计算.md](docs/manual/07-Agent批量计算.md) |
 | 写模板 | [docs/manual/02-模板开发指南.md](docs/manual/02-模板开发指南.md) |
 | 改代码前了解系统怎么运转 | [docs/架构全景.md](docs/架构全景.md) |
 | 调界面样式 | [docs/subsystems/UI设计规范.md](docs/subsystems/UI设计规范.md) |

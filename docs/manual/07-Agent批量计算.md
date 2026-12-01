@@ -1,0 +1,179 @@
+# Agent 批量计算
+
+Agent 指在本机运行的自动化脚本或 AI 助手。它可以把几十跑楼梯、几十根梁的参数成批填进你正开着的工程并算好，你只需在顶栏点一次「允许编辑」。这一篇讲怎么让脚本接进来，人在用 Windows 桌面版（双击 `Probatrix.exe`）；浏览器版 `probatrix serve` 没有这项协作，只有人自己编辑。
+
+## 1. 谁在编辑
+
+同一时刻只有一个编辑者。平时是你，参数随手改，改动会同步进软件里的当前工程（`.pbproj` 仍要你自己保存）。Agent 要改，先申请，由你放行一次；放行后你暂时退到观察席。
+
+Agent 宣布完成时顶栏只改一行提示——编辑权**不会**自动还给你，仍要点「收回编辑权」才恢复可编辑，在此之前界面一直是只读的。
+
+## 2. 一次交接的过程
+
+1. **申请**：Agent 提出申请后，顶栏出现「某某 请求编辑「工程名」」，右边是 `允许编辑` 与 `拒绝`。
+2. **允许**：点「允许编辑」，这一次授权覆盖它整批的后续写入，不必每加一项再点一次。
+   点击时，你正在编辑的改动会先并入软件里的工程，再切换编辑者——草稿与授权一起完成。这只是交接，不是存盘：`.pbproj` 要等你收回编辑权后自己点「保存工程」。
+3. **它改的时候界面只读**：参数照旧显示，可以选中复制；右侧预览、单项「重算」、导出 HTML 与 MD 照常可用；改参数、加项删项、复制行、上移下移、统一设置、列显隐、新建 / 打开 / 保存工程、刷新模板都置灰，批量表格里按 Ctrl+V 从 Excel 粘贴也不再生效。
+4. **完成**：顶栏显示「已完成，可以收回编辑权」，此后它再写会被拒。
+5. **收回**：点「收回编辑权」，界面取回它改好的最新工程，参数恢复可填，这时你再自己保存。
+6. **拒绝**：还没允许时点「拒绝」，申请作废，你的草稿原样保留，界面从头到尾可编辑。
+
+## 3. 找到这个窗口
+
+桌面版每次启动登记一个实例文件 `%LOCALAPPDATA%\Probatrix\instances\<instance_id>.json`，里面只有 `url`、`instance_id`、`pid`，**不含任何访问凭据**：谁都能读，但读了也只能申请，不能直接写工程。正常关窗会删掉它。
+
+异常退出（例如强制结束进程）会留下陈旧文件，别照着文件里的地址就发请求，按两步核验：
+
+- 只认 `http://127.0.0.1:<port>`：从 `url` 里取出端口，自己拼这个地址，不照抄文件里的整串地址；
+- 用这个地址读 `GET /api/agent`，返回 `enabled: true` 且 `instance_id` 与文件一致才算活的；连不上、`enabled: false`、或 `instance_id` 对不上，都是陈旧记录，跳过。
+
+同时开着几个工程窗口时，用同一响应里的 `project_name` 核对要改的是哪一个，**不要见了文件就挑第一个**——挑错窗口，改动会落到别的工程里。
+
+## 4. 接口与约束
+
+1. 读当前工程：`GET /api/agent` 给出 `project_id`，下面申请要带它。这也是核验时拿到的响应，直接复用；同一响应里还有会话状态（`pending` / `active` / `revision`）。
+2. 申请：`POST /api/agent/requests`，请求体 `{"project_id": "...", "name": "批量填楼梯"}`，返回 `{"request_id": "...", "token": "..."}`。`name` 是给你在顶栏认出是谁申请用的。
+3. 等人放行：轮询 `GET /api/agent`，`active.id` 等于自己的 `request_id` 即拿到编辑权；期间 `pending` 是还在等人点头，核对它同样对得上自己的申请号。若 `pending` 消失或被换成别人的申请号（被拒）、或 `project_id` 变了（你新建或打开了工程），直接退出，别继续空转。
+4. 之后的写操作一律带请求头 `Authorization: Bearer <token>`。没有有效授权返回 403；任务已结束再写返回 409。
+5. 查参数：`GET /api/templates` 列出模板，`GET /api/templates/{template_id}/schema` 给出参数名、类型、默认值、单位、可选值，只读派生参数标 `derived: true`。数值按 schema 里的参数约定填，`unit` 只用于显示。
+   这份 schema 是模板加载时从**模板源码里的参数声明**生成的：作者用字段名和 `Field(label=…, unit=…, choices=…, derived=…)` 声明参数，服务端把它转成可读的清单。所以 Agent 查得到每个参数怎么填，**不需要读模板源码**——这是它能照着图纸数据直接填参的原因。取值是否越界不在 schema 里列出，填错时写入会被拒并点名参数。
+6. 加计算项：`POST /api/agent/items`
+
+   ```json
+   {
+     "template_id": "stair.calc",
+     "shared": {"d": 150, "n": 10, "B": 1200},
+     "items": [
+       {"id": "stair-01", "name": "楼梯 1", "params": {"a": 280}},
+       {"id": "stair-02", "name": "楼梯 2", "params": {"a": 300}}
+     ]
+   }
+   ```
+
+   `shared` 放整批相同的参数，`items` 每项只写自己不同的（同名键以该项为准）；服务端合并成每项都完整的参数，与你在界面上填的一样。返回每项一条摘要：`id`、`ok`、`all_ok`、`max_ratio`、`checks`、`metrics`。`all_ok` 为 `false` 只说明有一项验算不满足，计算本身成功、也照样进了工程，可以接着改参数再算。
+7. 改一项再重算：`PATCH /api/agent/items/{id}`，请求体 `{"params": {...}, "name": "可选"}`；只传要改的键，其余沿用原值。
+8. 收工：`POST /api/agent/finish`。它只让顶栏提示完成，编辑权仍在它名下，等你点「收回编辑权」。
+
+接口还有一份机器可读的完整清单：`GET <窗口地址>/openapi.json` 列出全部端点的请求体与字段结构，浏览器打开 `GET /docs` 可以直接试调用。本节的流程讲的是「为什么按这个顺序走」，字段细节以那份清单为准。
+
+写入时守住这几条：
+
+- 拼错的参数名、模板自己算出的只读派生参数、类型或取值范围不对的值，一律拒绝，并点名是哪一项哪个参数。
+- **整批要么全写进去，要么一条都不写**：中途任何一项失败，前面算好的不会留在工程里。
+- 自定义 `id` 用 1～64 个字符，只许字母、数字、短横线、下划线；同一批次内不许重复。
+- 与工程里已有 `id` 撞上返回 409「计算项 ID 已存在」。先用 `GET /api/project` 核对那一项是真的在，还是上一次请求其实已经写进去了，再决定是否换 id——盲目重试会写出重复项。
+- 模板本身报错时，Agent 只收到一句摘要（如「楼梯 1：计算出错」），完整 traceback 留在桌面窗口里给你排查。
+- 只想试算、不动工程：`POST /api/run` 与 `POST /api/run-batch` 照旧可用，不需要任何授权。加上 `"strict": true` 时它们也按上面那条校验规则否定未知参数名、只读派生键和不合规的值，适合 Agent 先自查参数。
+
+HTTP 接口提供的是模板清单、参数 schema、计算结果和工程数据。Agent 还能读到本机哪些文件（例如 `examples/` 里的模板源码），取决于它自己的运行环境和你的授权，软件不提供操作系统级的隔离。
+
+## 5. 一个能跑的例子
+
+把下面的代码存成 `agent_fill.py`，先打开桌面版 Probatrix（工程里选中「板式楼梯计算」这个模板就够），再运行。脚本核验实例、申请编辑权，停在轮询里等你点「允许编辑」，点完自己往下走：整批加两跑楼梯、把第一跑改宽、打印每项最大比值与结论、宣布完成。不点它就一直等；点「拒绝」它当即退出。
+
+```python
+"""让 Agent 往 Probatrix 桌面版当前工程批量填参数（Python 标准库，复制即用）。"""
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+TEMPLATE = "stair.calc"                          # 换成本工程的模板，见 GET /api/templates
+COMMON = {"d": 150, "n": 10, "B": 1200}          # 整批相同的参数
+ITEMS = [("stair-01", "楼梯 1", {"a": 280}),      # id、名称、本项独有的参数
+         ("stair-02", "楼梯 2", {"a": 300})]
+
+
+def call(url, method="GET", body=None, token=None):
+    """发一个 JSON 请求；被拒时把服务端的中文说明原样抛出来。"""
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as res:
+            return json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raise RuntimeError(err.read().decode("utf-8", "replace")) from None
+
+
+def find_desktop(project_name=""):
+    """核验实例登记，返回 (本机地址, 该窗口的 GET /api/agent 响应)。"""
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        raise SystemExit("找不到 LOCALAPPDATA，请在 Windows 上运行。")
+    live, seen = [], []
+    for path in sorted((Path(local) / "Probatrix" / "instances").glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            port = urlsplit(record["url"]).port     # 只认本机回环，不照抄登记里的地址
+            if not port:
+                continue                            # 登记里没有端口：坏文件，跳过
+            base = "http://127.0.0.1:%d" % port
+            status = call(base + "/api/agent")
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            continue                                # 字段缺失或连不上：陈旧登记，跳过
+        if not status.get("enabled") or status["instance_id"] != record["instance_id"]:
+            continue                                # 端口被别的进程占用，同样按陈旧处理
+        seen.append(status["project_name"])
+        if not project_name or status["project_name"] == project_name:
+            live.append((base, status))
+    if len(live) != 1:
+        raise SystemExit("没有唯一匹配的工程（现存 %s），请关掉多余窗口，"
+                         "或在命令行带上工程名再跑。" % (seen or "无"))
+    return live[0]
+
+
+base, status = find_desktop(sys.argv[1] if len(sys.argv) > 1 else "")
+project_id = status["project_id"]                # 核验时已读到，直接复用
+request = call(base + "/api/agent/requests", "POST",
+               {"project_id": project_id, "name": "Python 示例脚本"})
+token = request["token"]
+print("已申请编辑权（申请号 %s），请在顶栏点「允许编辑」…" % request["request_id"])
+
+while True:                                      # 等人工放行
+    now = call(base + "/api/agent")
+    if now["project_id"] != project_id:
+        raise SystemExit("工程已切换，退出。")
+    if now["active"] and now["active"]["id"] == request["request_id"]:
+        break
+    pending = now["pending"]
+    if not pending or pending["id"] != request["request_id"]:
+        raise SystemExit("申请已被拒绝或替换，退出。")
+    time.sleep(2)
+
+added = call(base + "/api/agent/items", "POST", {
+    "template_id": TEMPLATE,
+    "shared": COMMON,
+    "items": [{"id": i, "name": n, "params": p} for i, n, p in ITEMS],
+}, token)
+for item in added["items"]:
+    print("%-10s %s  最大比值 %.3f  %s" % (
+        item["id"], item["name"], item["max_ratio"],
+        "全部满足" if item["all_ok"] else "有验算不满足"))
+
+first = ITEMS[0][0]
+again = call(base + "/api/agent/items/" + first, "PATCH", {"params": {"a": 320}}, token)
+print("%s 改 a=320 后最大比值 %.3f" % (first, again["item"]["max_ratio"]))
+
+call(base + "/api/agent/finish", "POST", None, token)
+print("已提交完成。页面仍只读，核对后点「收回编辑权」，再自行保存工程。")
+```
+
+## 6. 常见问题
+
+| 现象 | 原因与处理 |
+|---|---|
+| 顶栏一直不出现「请求编辑」 | Agent 找错了窗口，或本地服务不是桌面版。核对实例文件的端口能否打开，以及 `GET /api/agent` 是否 `enabled: true`。 |
+| 「当前工程已有 Agent 申请或授权」 | 同一工程只接受一份申请。先在顶栏处理那一条（允许或拒绝），再重新申请。 |
+| 「当前工程已切换，请重新读取工程信息」 | 你在这期间新建或打开了工程，`project_id` 变了。Agent 重读 `GET /api/agent` 再申请。 |
+| 返回 403 | 没有有效授权：没带 `Authorization: Bearer <token>`，或 token 不属于这份授权。 |
+| 返回 409 且提示任务已结束 | Agent 已宣布完成。剩下的事是你在顶栏点「收回编辑权」。 |
+| 「计算项 ID 已存在」 | 先 `GET /api/project` 核对那一项，确认不是上一次请求其实已成功，再换 id 重发。 |
+| 参数被拒 | 看返回里点名的参数：拼错名字、模板自动算出的只读参数、类型或取值不合规，改掉再发。 |
