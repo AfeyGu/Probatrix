@@ -7,7 +7,7 @@
  * - 统一设置只是「批量赋值操作」，每行参数始终存完整值。
  */
 import { reactive } from 'vue'
-import { api } from './api'
+import { api, hasDesktopController } from './api'
 
 // 工程文件版本与 src/probatrix/project.py 的 FORMAT_VERSION 同步。
 const PROJECT_FORMAT_VERSION = 1
@@ -15,14 +15,6 @@ export const PROJECT_FILE_SUFFIX = '.pbproj'
 export const PROJECT_FILE_TYPE = {
   description: 'Probatrix 工程',
   accept: { 'application/x-probatrix-project+json': [PROJECT_FILE_SUFFIX] },
-}
-
-function debounce(fn, ms) {
-  let t = null
-  return (...args) => {
-    clearTimeout(t)
-    t = setTimeout(() => fn(...args), ms)
-  }
 }
 
 export const store = reactive({
@@ -34,10 +26,14 @@ export const store = reactive({
   schema: null,                  // {params: [...], name, manual, hash, ...}
 
   project: { name: '未命名工程', items: [], views: {} },
+  projectReady: false,
+  agent: null,
+  handingOff: false,
+  saveError: '',
   activeItemId: null,
   viewMode: 'single',            // 'single' | 'batch'
 
-  results: {},                   // itemId -> RunResult（单项/批量共用）
+  results: Object.create(null),  // itemId -> RunResult（单项/批量共用）
   runningIds: new Set(),
 
   /** 导出偏好：离线版内嵌 KaTeX（~0.7 MB/文件，断网可看）；界面主题（浅色多套） */
@@ -65,28 +61,69 @@ function applyTheme(t) {
 applyTheme(store.pref.theme)
 
 let templateSelection = null
-const runDebounced = {}
-const syncNow = () => api.putProject(currentDoc()).catch(() => {})
-const syncDebounced = debounce(syncNow, 800)      // 工程变更自动回写服务端，刷新不丢
+const runTimers = new Map()
+const runningRequests = new Map()
+let syncTimer
+let projectRevision
+let projectQueue = Promise.resolve()
+
+export function projectReadOnly() {
+  return !store.projectReady || store.handingOff ||
+    !!(store.agent && (!hasDesktopController || store.agent.active))
+}
+
+// 防抖保存、切换工程、授权和跟随使用同一条请求队列，旧响应不会抢在新状态后应用。
+function queueProjectAction(action) {
+  const pending = projectQueue.then(action)
+  projectQueue = pending.catch(() => {})
+  return pending
+}
+
+function receiveAgentState(doc) {
+  store.agent = doc.agent ?? null
+  projectRevision = doc.agent?.revision
+}
+
+function syncDebounced() {
+  if (projectReadOnly()) return
+  clearTimeout(syncTimer)
+  syncTimer = setTimeout(() => {
+    queueProjectAction(async () => {
+      if (projectReadOnly()) return
+      receiveAgentState(await api.putProject(currentDoc(), projectRevision))
+      store.saveError = ''
+    }).catch(error => { store.saveError = `工程修改未同步。${error.message}` })
+  }, 800)
+}
 
 // ---------------------------------------------------------------- 基础
 export async function init() {
   await loadTemplates()
-  await pullProject()                             // 恢复服务端持有的工程
-  await restoreFileHandle()                       // 恢复上次保存位置（可原地覆写）
-  const first = store.project.items[0]
-  // 只有恢复出计算项才选中其模板；空白启动不默认建项，
-  // 界面停留在「选择模板后开始计算」空态，由用户自选模板
-  if (first?.template_id) await selectTemplate(first.template_id)
+  await restoreFileHandle()
+  await adoptProject(await api.getProject())
+  store.projectReady = true
+  if (store.agent) setTimeout(pollAgent, 1000)
 }
 
-async function pullProject() {
+async function pollAgent() {
   try {
-    const doc = await api.getProject()
-    if (doc?.items?.length) {
-      store.project = { name: doc.name, items: doc.items, views: doc.views ?? {} }
-    }
-  } catch { /* 服务端不可用时保持本地空工程 */ }
+    if (store.handingOff) return
+    await queueProjectAction(async () => {
+      if (store.handingOff) return
+      const latest = await api.agentStatus()
+      if ((store.agent?.active || latest.active || !hasDesktopController) &&
+          latest.revision !== projectRevision) {
+        await adoptProject(await api.getProject())
+      } else {
+        store.agent = latest
+      }
+      if (!store.projectReady) {
+        store.projectReady = true
+        if (!projectReadOnly()) syncDebounced()
+      }
+    })
+  } catch { /* 暂时无法读取时保留当前工程和编辑状态，下次轮询重试 */ }
+  finally { setTimeout(pollAgent, 1000) }
 }
 
 export async function loadTemplates() {
@@ -97,7 +134,8 @@ export async function loadTemplates() {
 }
 
 export async function refreshTemplates() {
-  const data = await api.refreshTemplates()
+  if (projectReadOnly()) return
+  const data = await queueProjectAction(() => api.refreshTemplates(projectRevision))
   store.templates = data.templates
   store.loaderErrors = data.errors
   await refreshStale()
@@ -109,7 +147,7 @@ export async function refreshTemplates() {
   }
 }
 
-export async function selectTemplate(templateId) {
+export async function selectTemplate(templateId, createDefault = true) {
   const project = store.project
   store.currentTemplateId = templateId
   if (store.schema?.template_id !== templateId) store.schema = null
@@ -122,15 +160,10 @@ export async function selectTemplate(templateId) {
     if (store.project !== project) return false
 
     const items = itemsOf(templateId)
-    if (!items.length) {
-      // 新模板的默认项由 addItem 设为当前项。
+    if (!items.length && createDefault && !projectReadOnly()) {
       await addItem(templateId)
     } else {
-      // 刷新或切换后补算无缓存结果的项，供预览和导出使用。
-      for (const item of items) if (!store.results[item.id]) scheduleRun(item.id)
-      if (store.viewMode === 'single' && !items.some(i => i.id === store.activeItemId)) {
-        store.activeItemId = items[0].id
-      }
+      prepareVisibleItems()
     }
     return templateSelection === selection && store.project === project
   } catch (error) {
@@ -138,6 +171,17 @@ export async function selectTemplate(templateId) {
     throw error
   } finally {
     if (templateSelection === selection) templateSelection = null
+  }
+}
+
+function prepareVisibleItems() {
+  const items = itemsOf(store.currentTemplateId)
+  // 补算供预览和导出使用，查看工程本身不产生工程写入。
+  for (const item of items) {
+    if (!store.results[item.id] && !store.runningIds.has(item.id)) scheduleRun(item.id)
+  }
+  if (store.viewMode === 'single' && !items.some(i => i.id === store.activeItemId)) {
+    store.activeItemId = items[0]?.id ?? null
   }
 }
 
@@ -161,6 +205,7 @@ export function activeItem() {
 }
 
 export async function addItem(templateId) {
+  if (projectReadOnly()) return null
   const project = store.project
   const selection = templateSelection
   let schema = store.schema
@@ -168,7 +213,7 @@ export async function addItem(templateId) {
     // 切换期间的加项和模板切换共用同一次参数请求。
     schema = await (selection?.templateId === templateId ? selection.schema : api.schema(templateId))
   }
-  if (store.project !== project) return null
+  if (store.project !== project || projectReadOnly()) return null
 
   const count = itemsOf(templateId).length + 1
   const params = {}
@@ -199,6 +244,7 @@ function defaultItemName(templateId, count) {
 }
 
 export function copyItem(id) {
+  if (projectReadOnly()) return
   const idx = store.project.items.findIndex(i => i.id === id)
   if (idx < 0) return
   const src = store.project.items[idx]
@@ -225,10 +271,11 @@ function toRawItem(item) {
 }
 
 export function deleteItem(id) {
+  if (projectReadOnly()) return
   const idx = store.project.items.findIndex(i => i.id === id)
   if (idx < 0) return
   store.project.items.splice(idx, 1)
-  delete store.results[id]
+  clearItemResult(id)
   syncDebounced()
   if (store.activeItemId === id) {
     store.activeItemId = itemsOf(store.currentTemplateId)[0]?.id ?? null
@@ -242,6 +289,7 @@ export function touch() {
 
 /** 上移/下移：与同模板相邻的计算项交换位置（dir: -1 上移 / 1 下移） */
 export function moveItem(templateId, id, dir) {
+  if (projectReadOnly()) return
   const items = store.project.items
   const idx = items.findIndex(i => i.id === id)
   if (idx < 0) return
@@ -260,29 +308,52 @@ export function moveItem(templateId, id, dir) {
 }
 
 // ---------------------------------------------------------------- 运行
-export function scheduleRun(itemId) {
+function cancelItemRun(itemId) {
+  clearTimeout(runTimers.get(itemId))
+  runTimers.delete(itemId)
+  runningRequests.delete(itemId)
+  store.runningIds.delete(itemId)
+}
+
+function clearItemResult(itemId) {
+  cancelItemRun(itemId)
+  delete store.results[itemId]
+}
+
+function scheduleRun(itemId) {
   const item = store.project.items.find(i => i.id === itemId)
   if (!item) return
-  syncDebounced()                             // 参数编辑也回写，刷新不丢
   const meta = store.templates.find(t => t.template_id === item.template_id)
-  if (meta?.manual) return                    // 仅手动模板：不自动跑
-  if (!runDebounced[itemId]) {
-    runDebounced[itemId] = debounce((id) => runItem(id), 300)
-  }
-  runDebounced[itemId](itemId)
+  if (meta?.manual) return
+  clearTimeout(runTimers.get(itemId))
+  runTimers.set(itemId, setTimeout(() => runItem(itemId), 300))
+}
+
+export function changeItem(itemId) {
+  if (projectReadOnly()) return
+  cancelItemRun(itemId)
+  scheduleRun(itemId)
+  syncDebounced()
 }
 
 export async function runItem(itemId) {
   const item = store.project.items.find(i => i.id === itemId)
   if (!item) return
+  clearTimeout(runTimers.get(itemId))
+  runTimers.delete(itemId)
+  const request = api.run(item.template_id, item.params, item.name)
+  runningRequests.set(itemId, request)
   store.runningIds.add(itemId)
+  let result
   try {
-    store.results[itemId] = await api.run(item.template_id, item.params, item.name)
-  } catch (e) {
-    store.results[itemId] = { ok: false, error_title: '请求失败', error: String(e) }
-  } finally {
-    store.runningIds.delete(itemId)
+    result = await request
+  } catch (error) {
+    result = { ok: false, error_title: '请求失败', error: String(error) }
   }
+  if (runningRequests.get(itemId) !== request) return
+  runningRequests.delete(itemId)
+  store.results[itemId] = result
+  store.runningIds.delete(itemId)
 }
 
 export async function runAll(templateId) {
@@ -292,9 +363,10 @@ export async function runAll(templateId) {
 
 /** 统一设置：把若干字段值应用到模板的全部行（批量赋值，非存储结构）。 */
 export function applyToAll(templateId, fields) {
+  if (projectReadOnly()) return
   for (const item of itemsOf(templateId)) {
     Object.assign(item.params, fields)
-    scheduleRun(item.id)
+    changeItem(item.id)
   }
 }
 
@@ -310,6 +382,7 @@ export function hiddenCols(templateId) {
 }
 
 export function toggleCol(templateId, name, visible) {
+  if (projectReadOnly()) return
   const views = store.project.views
   // 首次勾选时以当前生效集合初始化（含 batch_hidden 默认隐藏项），此后为绝对集合
   const view = (views[templateId] ??= { hidden_cols: hiddenCols(templateId).slice() })
@@ -323,6 +396,12 @@ export function visibleParams(templateId) {
   if (!store.schema) return []
   const hidden = new Set(hiddenCols(templateId))
   return store.schema.params.filter(p => !hidden.has(p.name))
+}
+
+export function paramText(value) {
+  if (value == null || value === '') return '—'
+  if (typeof value === 'boolean') return value ? '开' : '关'
+  return typeof value === 'object' ? JSON.stringify(value) : String(value)
 }
 
 // ---------------------------------------------------------------- hash 校验
@@ -346,9 +425,98 @@ function projectFileDoc() {
   return { format_version: PROJECT_FORMAT_VERSION, ...currentDoc() }
 }
 
-export async function putProject(doc) {
-  store.project = await api.putProject(doc)
-  await refreshStale()
+async function adoptProject(doc, replaced = false) {
+  const incoming = new Map(doc.items.map(item => [item.id, item]))
+  const unchanged = new Map()
+  for (const item of store.project.items) {
+    const next = incoming.get(item.id)
+    if (!replaced && next && JSON.stringify(toRawItem(item)) === JSON.stringify(toRawItem(next))) {
+      unchanged.set(item.id, item)
+    } else {
+      clearItemResult(item.id)
+      store.staleIds.delete(item.id)
+    }
+  }
+  const items = doc.items.map(item => unchanged.get(item.id) ?? item)
+  store.project = { name: doc.name, items, views: doc.views ?? {} }
+  for (const [id, result] of Object.entries(doc.results ?? {})) {
+    clearItemResult(id)
+    store.results[id] = result
+  }
+  receiveAgentState(doc)
+
+  const current = store.currentTemplateId
+  const first = items.find(item => store.templates.some(t => t.template_id === item.template_id))
+  const hasCurrent = items.some(item => item.template_id === current)
+  if (replaced && first) store.activeItemId = first.id
+  const templateId = (replaced || !current || (!hasCurrent && doc.agent?.active)) && first
+    ? first.template_id : current
+  if (templateId && store.schema?.template_id !== templateId) {
+    await selectTemplate(templateId, false)
+  } else {
+    prepareVisibleItems()
+  }
+  if (replaced && !items.length) store.activeItemId = null
+}
+
+async function replaceProject(doc) {
+  if (projectReadOnly()) throw new Error('当前工程处于只读状态')
+  store.handingOff = true
+  clearTimeout(syncTimer)
+  let replaced = false
+  try {
+    await queueProjectAction(async () => {
+      const saved = await api.putProject(doc, projectRevision, true)
+      await adoptProject(saved, true)
+      replaced = true
+      await refreshStale()
+      store.saveError = ''
+    })
+  } finally {
+    store.handingOff = false
+    if (!replaced) syncDebounced()
+  }
+}
+
+export async function approveAgentEdit(requestId) {
+  if (!hasDesktopController || projectReadOnly()) return
+  store.handingOff = true
+  clearTimeout(syncTimer)
+  try {
+    await queueProjectAction(async () => {
+      // 后端以当前版本为条件，将草稿保存与授权一起提交。
+      const doc = await api.approveAgent(requestId, currentDoc(), projectRevision)
+      await adoptProject(doc)
+      store.saveError = ''
+    })
+  } catch (error) {
+    // 响应丢失时，等下一次读取授权状态后再恢复编辑，避免新的草稿被跟随刷新覆盖。
+    if (!error.status || error.status >= 500) store.projectReady = false
+    throw error
+  } finally {
+    store.handingOff = false
+    if (!projectReadOnly()) syncDebounced()
+  }
+}
+
+export async function revokeAgentEdit(requestId) {
+  if (!hasDesktopController || store.handingOff) return
+  const wasActive = store.agent?.active?.id === requestId
+  store.handingOff = true
+  try {
+    await queueProjectAction(async () => {
+      const doc = await api.revokeAgent(requestId)
+      if (wasActive) {
+        await adoptProject(doc)
+        store.saveError = ''
+      } else {
+        store.agent = doc.agent   // 拒绝申请时保留仍在编辑的本地草稿
+      }
+    })
+  } finally {
+    store.handingOff = false
+    if (!wasActive && !projectReadOnly()) syncDebounced()
+  }
 }
 
 export function downloadFile(filename, content, mime = 'application/json') {
@@ -413,6 +581,7 @@ async function restoreFileHandle() {
 
 /** 保存工程：有句柄则原地覆写；无句柄弹原生另存为。返回文件名，回退下载返回 null。 */
 export async function saveProjectAs() {
+  if (projectReadOnly()) throw new Error('当前工程处于只读状态')
   if (!fsPickSupported) {
     downloadFile(`${store.project.name || '工程'}${PROJECT_FILE_SUFFIX}`, JSON.stringify(projectFileDoc(), null, 2))
     return null
@@ -439,26 +608,18 @@ export async function openProjectFile(file) {
   if (doc?.format_version !== PROJECT_FORMAT_VERSION) {
     throw new Error(`工程文件版本不支持（需要版本 ${PROJECT_FORMAT_VERSION}）`)
   }
-  await putProject(doc)
+  await replaceProject(doc)
   if (handle) {
     fileHandle = handle
     await idbSet('pbproj-handle', handle)
-  }
-  const first = store.project.items[0]
-  if (first) {
-    if (await selectTemplate(first.template_id)) store.activeItemId = first.id
   }
 }
 
 /** 新建空白工程：脱离当前文件，下次保存会弹另存为 */
 export async function newBlankProject() {
-  store.project = { name: '未命名工程', items: [], views: {} }
-  store.results = {}
-  store.staleIds = new Set()
-  store.activeItemId = null
+  await replaceProject({ name: '未命名工程', items: [], views: {} })
   fileHandle = null
   if (fsPickSupported) { try { await idbSet('pbproj-handle', null) } catch { /* 忽略 */ } }
-  syncNow()
 }
 
 // ---------------------------------------------------------------- 导出

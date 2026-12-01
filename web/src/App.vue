@@ -3,8 +3,9 @@ import { computed, nextTick, onMounted, ref, shallowRef } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { store, refreshTemplates, selectTemplate, setView, addItem,
          saveProjectAs, openProjectFile, exportProjectHtml, exportProjectMd,
-         newBlankProject, touch, setOfflineExport, setTheme, fsPickSupported,
-         PROJECT_FILE_SUFFIX, PROJECT_FILE_TYPE } from './store'
+         newBlankProject, touch, setOfflineExport, setTheme, fsPickSupported, projectReadOnly,
+         approveAgentEdit, revokeAgentEdit, PROJECT_FILE_SUFFIX, PROJECT_FILE_TYPE } from './store'
+import { hasDesktopController } from './api'
 import SingleView from './components/SingleView.vue'
 import BatchView from './components/BatchView.vue'
 import WindowControls from './components/WindowControls.vue'
@@ -12,6 +13,26 @@ import WindowControls from './components/WindowControls.vue'
 const fileInput = ref(null)
 const desktopWindow = shallowRef(null)
 const windowControls = ref(null)
+const readOnly = computed(projectReadOnly)
+const activeAgent = computed(() => store.agent?.active)
+const pendingAgent = computed(() => store.agent?.pending)
+const projectNotice = computed(() => {
+  if (activeAgent.value?.completed) return `${activeAgent.value.name} 已完成，可以收回编辑权`
+  if (activeAgent.value) return `${activeAgent.value.name} 持有编辑权，当前只读`
+  if (pendingAgent.value && hasDesktopController) {
+    return `${pendingAgent.value.name} 请求编辑「${store.project.name}」`
+  }
+  if (store.agent && !hasDesktopController) return '桌面工程仅供查看'
+  return ''
+})
+
+async function onAgentDecision(action, requestId) {
+  try {
+    await action(requestId)
+  } catch (error) {
+    ElMessage.error(error.message)
+  }
+}
 
 onMounted(async () => {
   try {
@@ -87,8 +108,12 @@ async function onSaveProject() {
 }
 
 async function onNewProject() {
-  await ElMessageBox.confirm('新建工程将清空当前内容，继续？', '新建工程', { type: 'warning' })
-  await newBlankProject()
+  try {
+    await ElMessageBox.confirm('新建工程将清空当前内容，继续？', '新建工程', { type: 'warning' })
+    await newBlankProject()
+  } catch (error) {
+    if (error instanceof Error) ElMessage.error(`新建失败：${error.message}`)
+  }
 }
 
 async function onExportProject() {
@@ -153,19 +178,19 @@ function ratioOf(item) {
 </script>
 
 <template>
-  <el-container class="root">
+  <el-container class="root" direction="vertical">
     <el-header height="48px" class="header" :class="{ 'desktop-header': desktopWindow }"
                :data-tauri-drag-region="desktopWindow ? '' : undefined">
       <div class="hgroup">
         <span class="brand" :data-tauri-drag-region="desktopWindow ? '' : undefined">Probatrix</span>
         <el-input v-model="store.project.name" class="proj-name" placeholder="工程名"
-                  @change="touch" />
+                  aria-label="工程名" :readonly="readOnly" @change="touch" />
       </div>
       <div class="hgroup">
-        <el-button @click="onNewProject">新建</el-button>
+        <el-button :disabled="readOnly" @click="onNewProject">新建</el-button>
         <input ref="fileInput" type="file" :accept="PROJECT_FILE_SUFFIX" hidden @change="onOpenFile" />
-        <el-button @click="onOpenProject">打开</el-button>
-        <el-button @click="onSaveProject">保存工程</el-button>
+        <el-button :disabled="readOnly" @click="onOpenProject">打开</el-button>
+        <el-button :disabled="readOnly" @click="onSaveProject">保存工程</el-button>
       </div>
       <div class="hgroup">
         <el-select v-model="store.currentTemplateId" class="tpl-select"
@@ -204,13 +229,28 @@ function ratioOf(item) {
                 {{ store.pref.offlineExport ? '✓ ' : '' }}导出离线版（内嵌公式字体，约 0.7 MB）
               </el-dropdown-item>
               <el-dropdown-item command="md" divided>导出 Markdown（.md 计算原文）</el-dropdown-item>
-              <el-dropdown-item command="refresh" divided>刷新模板</el-dropdown-item>
+              <el-dropdown-item command="refresh" :disabled="readOnly" divided>刷新模板</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
       </div>
       <WindowControls v-if="desktopWindow" ref="windowControls" :window-api="desktopWindow" />
     </el-header>
+
+    <div class="project-notice" :class="{ 'is-visible': projectNotice || store.saveError }">
+      <span class="project-notice-text" role="status" :title="projectNotice">{{ projectNotice }}</span>
+      <span v-if="store.saveError" class="project-notice-error" role="alert">{{ store.saveError }}</span>
+      <template v-if="hasDesktopController">
+        <el-button v-if="activeAgent" :loading="store.handingOff"
+                   @click="onAgentDecision(revokeAgentEdit, activeAgent.id)">收回编辑权</el-button>
+        <template v-else-if="pendingAgent">
+          <el-button :loading="store.handingOff"
+                     @click="onAgentDecision(approveAgentEdit, pendingAgent.id)">允许编辑</el-button>
+          <el-button :disabled="store.handingOff"
+                     @click="onAgentDecision(revokeAgentEdit, pendingAgent.id)">拒绝</el-button>
+        </template>
+      </template>
+    </div>
 
     <el-container class="body">
       <el-aside width="clamp(200px, 22vw, 270px)" class="aside glass-panel">
@@ -224,7 +264,7 @@ function ratioOf(item) {
         <div class="aside-head">
           <span>计算项</span>
           <el-button size="small"
-                     :disabled="!store.currentTemplateId"
+                     :disabled="readOnly || !store.currentTemplateId"
                      @click="onAddItem">
             ＋ 加一项
           </el-button>
@@ -245,14 +285,14 @@ function ratioOf(item) {
           </div>
         </div>
         <div v-if="!store.project.items.length" class="empty-hint">
-          还没有计算项：选择模板后点「＋加一项」
+          {{ readOnly ? '暂无计算项' : '还没有计算项：选择模板后点「＋加一项」' }}
         </div>
       </el-aside>
 
       <el-main class="main">
         <SingleView v-if="store.viewMode === 'single' && store.activeItemId" />
         <BatchView v-else-if="store.viewMode === 'batch' && store.currentTemplateId" />
-        <el-empty v-else description="选择模板后开始计算" />
+        <el-empty v-else :description="readOnly ? '暂无计算项' : '选择模板后开始计算'" />
       </el-main>
     </el-container>
   </el-container>
@@ -398,6 +438,17 @@ body {
 }
 .hgroup { display: flex; align-items: center; gap: 6px; }
 .header-spacer { flex: 1; }
+.project-notice { display: flex; align-items: center; gap: 8px; }
+.project-notice.is-visible {
+  padding: 4px 12px; background: var(--cb-surface); border-bottom: 1px solid var(--cb-border);
+}
+.project-notice-text,
+.project-notice-error {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--cb-text); font-size: 13px;
+}
+.project-notice .el-button { flex: none; }
+.project-notice .el-button + .el-button { margin-left: 0; }
 .server-url {
   font-size: 12px; color: var(--cb-text-3); font-family: var(--cb-font-num);
   white-space: nowrap; user-select: text;
@@ -490,9 +541,11 @@ body {
 .el-button.is-text, .el-button.is-link {
   border: 0; background: transparent; box-shadow: none;
 }
-.el-button.is-text:hover, .el-button.is-link:hover { background: var(--cb-hover); }
-.el-button--primary.is-text, .el-button--primary.is-link { color: var(--cb-accent); }
-.el-button--danger.is-text { color: var(--cb-bad); }
+.el-button.is-text:not(.is-disabled):hover,
+.el-button.is-link:not(.is-disabled):hover { background: var(--cb-hover); }
+.el-button--primary.is-text:not(.is-disabled),
+.el-button--primary.is-link:not(.is-disabled) { color: var(--cb-accent); }
+.el-button--danger.is-text:not(.is-disabled) { color: var(--cb-bad); }
 /* split-button：两段各自胶囊端 */
 .el-button-group .el-button:first-child {
   border-radius: var(--cb-r-pill) 0 0 var(--cb-r-pill);

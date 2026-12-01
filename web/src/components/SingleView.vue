@@ -2,10 +2,12 @@
 /** 单项视图：左侧参数表单（声明即界面），右侧计算书实时预览（KaTeX）。 */
 import { computed, ref, watch, nextTick } from 'vue'
 import renderMathInElement from 'katex/contrib/auto-render'
-import { store, activeItem, scheduleRun, runItem, exportItemHtml, exportItemMd, deleteItem } from '../store'
+import { store, activeItem, changeItem, runItem, exportItemHtml, exportItemMd, deleteItem,
+         projectReadOnly, paramText } from '../store'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 const item = computed(() => activeItem())
+const readOnly = computed(projectReadOnly)
 
 const groups = computed(() => {
   if (!store.schema) return []
@@ -65,7 +67,7 @@ watch(() => result.value?.html, async (html) => {
 }, { immediate: true })
 
 function onChanged() {
-  scheduleRun(item.value.id)
+  if (item.value) changeItem(item.value.id)
 }
 
 async function onExport() {
@@ -136,12 +138,13 @@ function rowsOf(params) {
   <div v-if="item" class="single">
     <div class="pane glass-panel form-pane">
       <div class="pane-head">
-        <el-input v-model="item.name" class="item-name" placeholder="计算项名称" />
+        <el-input v-model="item.name" class="item-name" placeholder="计算项名称"
+                  aria-label="计算项名称" :readonly="readOnly" @change="onChanged" />
         <el-tag v-if="running" size="small" type="info">计算中…</el-tag>
         <el-button size="small" @click="runItem(item.id)">重算</el-button>
         <el-button size="small" @click="onExport">导出 HTML</el-button>
         <el-button size="small" @click="onExportMd">MD</el-button>
-        <el-button size="small" text type="danger" @click="onDelete">删除</el-button>
+        <el-button size="small" text type="danger" :disabled="readOnly" @click="onDelete">删除</el-button>
       </div>
 
       <el-collapse v-model="openGroups">
@@ -163,6 +166,11 @@ function rowsOf(params) {
                   </span>
                 </div>
               </el-tooltip>
+              <div v-else-if="readOnly" class="derived">
+                <span class="derived-val" :title="paramText(item.params[p.name])">
+                  {{ paramText(item.params[p.name]) }}
+                </span>
+              </div>
               <el-select v-else-if="controlType(p) === 'select'"
                          v-model="item.params[p.name]" @change="onChanged">
                 <el-option v-for="c in p.choices" :key="c" :value="c" :label="c" />
@@ -188,7 +196,7 @@ function rowsOf(params) {
       <div v-show="result?.ok" ref="previewEl" class="doc-paper">
         <div class="cb-doc" v-html="previewHtml" />
       </div>
-      <el-empty v-if="!result" description="尚无结果，修改参数即自动计算" />
+      <el-empty v-if="!result" :description="readOnly ? '尚无计算结果' : '尚无结果，修改参数即自动计算'" />
     </div>
   </div>
 </template>

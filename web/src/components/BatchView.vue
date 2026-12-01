@@ -2,13 +2,14 @@
 /** 批量视图：一行一个构件；列显隐、统一设置、Excel 粘贴、行内比值/结论。 */
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { store, itemsOf, visibleParams, hiddenCols, toggleCol, scheduleRun,
+import { store, itemsOf, visibleParams, hiddenCols, toggleCol, changeItem,
          runAll, addItem, copyItem, deleteItem, moveItem, applyToAll,
-         exportItemHtml, exportItemMd } from '../store'
+         exportItemHtml, exportItemMd, projectReadOnly, paramText } from '../store'
 
 const templateId = computed(() => store.currentTemplateId)
 const items = computed(() => itemsOf(templateId.value))
 const cols = computed(() => visibleParams(templateId.value))
+const readOnly = computed(projectReadOnly)
 
 const runningAny = computed(() => items.value.some(i => store.runningIds.has(i.id)))
 const summary = computed(() => {
@@ -40,6 +41,7 @@ function openUni() {
 }
 function isMixed(p) { return mixedNames.value.includes(p.name) }
 function applyUni() {
+  if (readOnly.value) return
   // 只统一「本来就一致」的字段和「用户填/选了值」的字段；
   // 混合且留空的字段保持各行原值（避免用第一行的值悄悄覆盖其他行）
   const patch = {}
@@ -85,6 +87,7 @@ function derivedText(row, p) {
 
 // ---- Excel 粘贴：TSV → 可见参数列，行数不够自动补行 ----
 function onPaste(e) {
+  if (readOnly.value) return
   const text = e.clipboardData?.getData('text/plain')
   if (!text) return
   const lines = text.trim().split(/\r?\n/).filter(l => l)
@@ -112,15 +115,15 @@ function onPaste(e) {
     const item = items.value[i]
     if (!item) {
       addItem(templateId.value).then(created => {
-        if (!created) return
+        if (!created || readOnly.value) return
         write(created, cells)
-        scheduleRun(created.id)
+        changeItem(created.id)
       })
       appended++
       return
     }
     write(item, cells)
-    scheduleRun(item.id)
+    changeItem(item.id)
   })
   ElMessage.success(`粘贴 ${lines.length} 行${appended ? `（新增 ${appended} 行）` : ''}，开始重算`)
 }
@@ -180,16 +183,16 @@ async function onExportRowMd(row) {
 <template>
   <div class="batch glass-panel" @paste="onPaste">
     <div class="toolbar">
-      <el-button type="primary" plain @click="addItem(templateId)">＋ 加一行</el-button>
+      <el-button type="primary" plain :disabled="readOnly" @click="addItem(templateId)">＋ 加一行</el-button>
       <el-button :loading="runningAny" @click="runAll(templateId)">全部重算</el-button>
-      <el-button @click="openUni">统一设置</el-button>
+      <el-button :disabled="readOnly" @click="openUni">统一设置</el-button>
       <el-popover v-model:visible="colVisible" width="260" trigger="click">
         <template #reference>
-          <el-button>列显隐</el-button>
+          <el-button :disabled="readOnly">列显隐</el-button>
         </template>
         <div v-for="p in store.schema?.params || []" :key="p.name" class="col-row">
           <el-checkbox
-            :model-value="!hiddenCols(templateId).includes(p.name)"
+            :model-value="!hiddenCols(templateId).includes(p.name)" :disabled="readOnly"
             @change="v => toggleCol(templateId, p.name, v)">
             {{ p.label || p.name }}<span v-if="p.unit" class="unit">（{{ p.unit }}）</span>
           </el-checkbox>
@@ -200,14 +203,15 @@ async function onExportRowMd(row) {
         <template v-if="summary.done">，已算 {{ summary.done }}</template>
         <template v-if="summary.bad">，<b class="bad">{{ summary.bad }} 行不满足</b></template>
       </span>
-      <span class="hint">支持从 Excel 直接 Ctrl+V 粘贴（按当前可见列对齐，行数不够自动补行）</span>
+      <span v-if="!readOnly" class="hint">支持从 Excel 直接 Ctrl+V 粘贴（按当前可见列对齐，行数不够自动补行）</span>
     </div>
 
     <el-table :data="items" row-key="id" size="small" border
               class="grid">
       <el-table-column label="名称" width="150" fixed="left">
         <template #default="{ row }">
-          <el-input v-model="row.name" size="small" />
+          <el-input v-model="row.name" size="small" aria-label="计算项名称"
+                    :readonly="readOnly" @change="changeItem(row.id)" />
         </template>
       </el-table-column>
 
@@ -224,17 +228,18 @@ async function onExportRowMd(row) {
               {{ derivedFailed(row, p) ? '默认值' : '自动' }}
             </span>
           </span>
+          <span v-else-if="readOnly" class="metric-cell">{{ paramText(row.params[p.name]) }}</span>
           <el-select v-else-if="cellType(p) === 'select'" v-model="row.params[p.name]"
-                     size="small" @change="scheduleRun(row.id)">
+                     size="small" @change="changeItem(row.id)">
             <el-option v-for="c in p.choices" :key="c" :value="c" :label="c" />
           </el-select>
           <el-input-number v-else-if="cellType(p) === 'number'" v-model="row.params[p.name]"
                            size="small" :controls="false" class="num"
-                           @change="scheduleRun(row.id)" />
+                           @change="changeItem(row.id)" />
           <el-switch v-else-if="cellType(p) === 'switch'" v-model="row.params[p.name]"
-                     size="small" @change="scheduleRun(row.id)" />
+                     size="small" @change="changeItem(row.id)" />
           <el-input v-else v-model="row.params[p.name]" size="small"
-                    @change="scheduleRun(row.id)" />
+                    @change="changeItem(row.id)" />
         </template>
       </el-table-column>
 
@@ -273,15 +278,15 @@ async function onExportRowMd(row) {
       <el-table-column label="操作" width="208" fixed="right">
         <template #default="{ row }">
           <el-button size="small" text type="primary" title="上移"
-                     :disabled="!canMove(row, -1)"
+                     :disabled="readOnly || !canMove(row, -1)"
                      @click="moveItem(templateId, row.id, -1)">↑</el-button>
           <el-button size="small" text type="primary" title="下移"
-                     :disabled="!canMove(row, 1)"
+                     :disabled="readOnly || !canMove(row, 1)"
                      @click="moveItem(templateId, row.id, 1)">↓</el-button>
-          <el-button size="small" text type="primary" @click="copyItem(row.id)">复制</el-button>
+          <el-button size="small" text type="primary" :disabled="readOnly" @click="copyItem(row.id)">复制</el-button>
           <el-button size="small" text type="primary" title="导出 HTML" @click="onExportRow(row)">导出</el-button>
           <el-button size="small" text type="primary" title="导出 Markdown" @click="onExportRowMd(row)">MD</el-button>
-          <el-button size="small" text type="danger" @click="deleteItem(row.id)">删</el-button>
+          <el-button size="small" text type="danger" :disabled="readOnly" @click="deleteItem(row.id)">删</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -312,7 +317,7 @@ async function onExportRowMd(row) {
       </div>
       <template #footer>
         <el-button @click="uniVisible = false">取消</el-button>
-        <el-button type="primary" @click="applyUni">应用到全部</el-button>
+        <el-button type="primary" :disabled="readOnly" @click="applyUni">应用到全部</el-button>
       </template>
     </el-dialog>
   </div>
