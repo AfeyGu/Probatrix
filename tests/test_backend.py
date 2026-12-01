@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -70,6 +71,49 @@ def test_loader_refresh_picks_up_edits(tpl_dir: Path) -> None:
     )
     loader.scan()                                # 不重启、直接刷新
     assert loader.entries["gl.calc"].meta.name == "钢梁强度验算V2"
+
+
+def test_loader_same_second_equal_length_edit_bypasses_pyc_cache(tmp_path: Path) -> None:
+    """同一秒内做等长修改后刷新：执行的必须是新源码，不能命中旧 .pyc。
+
+    Python 的字节码缓存键是「源文件 mtime 秒值 + 文件大小」；把源码里的数字
+    215 改成 305（等长）并在同一整秒内落盘，两个键都不变 → 复用旧字节码，
+    而 loader 算的 sha256 读的是新源码：hash 变了、模板行为却还是旧的。
+    入口模块改成读源码 compile+exec 后，这种「改文件不生效」就不会再出现。
+    """
+    tpl = (
+        "from pydantic import BaseModel\n"
+        "from probatrix import Probatrix, template\n"
+        "class P(BaseModel):\n"
+        "    x: float = 1.0\n"
+        "@template('缓存模板')\n"
+        "def calc(p: P) -> Probatrix:\n"
+        "    return Probatrix().metric('v', 215).p('ok')\n"
+    )
+    path = tmp_path / "tpl.py"
+    path.write_text(tpl, encoding="utf-8")
+    before = path.stat()
+
+    loader = TemplateLoader(tmp_path)
+    loader.scan()
+    assert loader.errors == []
+    first = run_template(loader.entries["tpl.calc"].meta, {})
+    assert first.ok, first.error
+    assert first.metrics["v"] == 215
+    hash_before = loader.entries["tpl.calc"].hash
+
+    path.write_text(tpl.replace("215", "305"), encoding="utf-8")   # 等长修改
+    # 把亚秒部分往后挪，整秒仍是同一秒：mtime 秒值与大小都撞上缓存键
+    os.utime(path, (before.st_mtime, int(before.st_mtime) + 0.3))
+    after = path.stat()
+    assert after.st_size == before.st_size                  # 前提：长度不变
+    assert int(after.st_mtime) == int(before.st_mtime)      # 前提：同一整秒
+
+    loader.scan()
+    assert loader.entries["tpl.calc"].hash != hash_before   # hash 跟着源码变
+    second = run_template(loader.entries["tpl.calc"].meta, {})
+    assert second.ok, second.error
+    assert second.metrics["v"] == 305                       # 行为也必须是新代码
 
 
 def test_loader_error_isolation(tmp_path: Path) -> None:

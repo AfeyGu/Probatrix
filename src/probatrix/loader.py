@@ -209,7 +209,15 @@ class TemplateLoader:
                 raise ImportError(f"无法构造导入规格：{entry.path}")
             module = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = module
-            spec.loader.exec_module(module)
+            # 不用 spec.loader.exec_module：它会命中 __pycache__ 的 .pyc。Python 的
+            # 缓存键是「源文件 mtime 秒值 + 大小」，同一秒内做等长改动（把 215 改成
+            # 305）两者都不变 → 复用旧字节码，而 hash 读的是新源码，于是 hash 变了、
+            # 模板行为没变。改成读源码直接 compile+exec，元数据（__name__/__file__/
+            # __package__/__path__）仍由 spec 提供；bytes 交给 compile 让文件内的编码
+            # 声明（PEP 263）照常生效；dont_inherit 防本文件的 __future__ 标志漏给模板。
+            source = entry.path.read_bytes()
+            code = compile(source, str(entry.path), "exec", dont_inherit=True)
+            exec(code, module.__dict__)
         except Exception:
             import traceback
             self.errors.append(LoadError(file=entry.path, error=traceback.format_exc()))
