@@ -122,7 +122,7 @@ def calc(p: GLParams) -> Probatrix:
     b.derive(
         r"M",
         r"\gamma_Q\left(\dfrac{qL^2}{8}+\dfrac{PL}{4}\right)",
-        rf"{p.gamma_Q:g}\left(\dfrac{{{q:g}\times{L:g}^2}}{{8}}+\dfrac{{{P/1000:g}\times{L:g}}}{{4}}\right) = {M/1e6:.2f}\ \mathrm{{kN\cdot m}}",
+        rf"{p.gamma_Q:g}\left(\dfrac{{{q:g}\times{L:g}^2}}{{8}}+\dfrac{{{P/1000:g}\times 10^3\times{L:g}}}{{4}}\right) = {M/1e6:.2f}\ \mathrm{{kN\cdot m}}",
     )
     b.p(f"其中均布荷载贡献 {Mq/1e6:.2f} kN·m，跨中集中力贡献 {Mp/1e6:.2f} kN·m。")
 
@@ -142,7 +142,7 @@ def calc(p: GLParams) -> Probatrix:
     b.derive(
         r"\delta",
         r"\dfrac{5qL^4}{384EI}+\dfrac{PL^3}{48EI}",
-        rf"\dfrac{{5\times{q:g}\times{L:g}^4}}{{384\times{E:,.0f}\times{p.I:,.0f}}}+\dfrac{{{P/1000:g}\times{L:g}^3}}{{48\times{E:,.0f}\times{p.I:,.0f}}} = {delta:.2f}\ \mathrm{{mm}}",
+        rf"\dfrac{{5\times{q:g}\times{L:g}^4}}{{384\times{E:,.0f}\times{p.I:,.0f}}}+\dfrac{{{P/1000:g}\times 10^3\times{L:g}^3}}{{48\times{E:,.0f}\times{p.I:,.0f}}} = {delta:.2f}\ \mathrm{{mm}}",
     )
     b.p(f"其中均布荷载贡献 {dq:.2f} mm，跨中集中力贡献 {dp:.2f} mm；挠度按标准值计算，不乘分项系数。")
     b.check(

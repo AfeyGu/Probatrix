@@ -262,9 +262,16 @@ class Probatrix:
         return max(ratios) if ratios else None
 
     @property
-    def all_ok(self) -> bool:
+    def all_ok(self) -> bool | None:
+        """三态：None=无验算项（不适用，如纯图文报告）；有验算项时为全体结论。
+
+        与出错时 RunResult.all_ok=None 的语义一致：批量视图对 None 不计入
+        「不满足」行，也不显示红色结论。
+        """
         checks = self.checks
-        return bool(checks) and all(c.passed for c in checks)
+        if not checks:
+            return None
+        return all(c.passed for c in checks)
 
     # ------------------------------------------------------------------
     # 渲染

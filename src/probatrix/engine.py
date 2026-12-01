@@ -23,7 +23,6 @@ class RunResult:
     """一次模板执行的完整结果（成功与失败都是它，不抛异常）。"""
 
     ok: bool = False
-    md: str = ""                                # Markdown 导出物（纯阅读，不参与渲染）
     html: str = ""                              # items 直出的 HTML（预览/导出用）
     checks: list[dict[str, Any]] = field(default_factory=list)   # 供表格/汇总
     metrics: dict[str, Any] = field(default_factory=dict)        # 批量表格附加指标列
@@ -33,9 +32,20 @@ class RunResult:
     all_ok: bool | None = None
     error_title: str = ""                       # 简短错误标题，如「参数校验失败」
     error: str = ""                             # 原样 traceback / 校验详情
+    _book: Any = field(default=None, repr=False)    # 成功时挂住 Probatrix，md 惰性生成
+    _md: str | None = field(default=None, repr=False)
+
+    @property
+    def md(self) -> str:
+        """Markdown 导出物（纯阅读，不参与渲染）。按需生成：预览/批量高频响应
+        只取 html，导出 Markdown（/api/export/md）时才渲染——一份图文报告的 md
+        与 html 各含一份同图 base64，每次计算都生成会让响应体近乎翻倍。"""
+        if self._md is None:
+            self._md = self._book.to_markdown() if self._book is not None else ""
+        return self._md
 
     def from_book(self, book: Any) -> "RunResult":
-        self.md = book.to_markdown()
+        self._book = book
         self.html = book.to_html()
         self.metrics = dict(getattr(book, "metrics", {}) or {})
         self.checks = [
@@ -84,6 +94,13 @@ def run_template(meta: TemplateMeta, params_data: dict[str, Any],
         return RunResult(
             error_title="参数校验失败",
             error=f"{e.title}\n{e}",
+        )
+    except Exception:
+        # 自定义校验器可能抛任意异常（如查表 KeyError）：run_template 的契约
+        # 是永不抛出——否则 /api/run-batch 一行坏参数会炸掉整批。
+        return RunResult(
+            error_title="参数校验失败",
+            error=traceback.format_exc(),
         )
     # 派生只读参数：求值并写回实例，界面显示与模板 p.该字段 同源
     derived, derived_errors = meta.apply_derived(params)

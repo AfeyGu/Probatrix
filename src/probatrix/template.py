@@ -59,9 +59,13 @@ class TemplateMeta:
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """求值派生参数并写回参数实例，返回 ({字段名: 值}, {失败字段: 原因})。
 
-        写回是为了「界面显示的值」与「计算读到的值」同源：模板 calc 里照常
-        用 p.该字段 即可，不必再查一次表。单个字段求值抛异常时跳过它——界面
-        那一格标「默认值」，计算继续（默认值兜底），不因为一个读数坏掉整份计算书。
+        逐项「求值即写回」：声明顺序里排在后面的派生函数读到的是前面已生效
+        的值，因此派生可以引用派生（链式）。写回是为了「界面显示的值」与
+        「计算读到的值」同源：模板 calc 里照常用 p.该字段 即可，不必再查一次表。
+        模型冻结（frozen）或赋值校验（validate_assignment）拒绝 setattr 时，退
+        object.__setattr__ 直写字段——派生值是模板自己算的，绝不允许「界面显示
+        一套、计算用另一套」。单个字段求值抛异常时跳过它——界面那一格标「默认
+        值」，计算继续（默认值兜底），不因为一个读数坏掉整份计算书。
 
         返回值而不是挂在 self 上：一个 meta 被同模板的所有行、所有并发请求共用，
         状态挂在 meta 上会被别人覆盖。
@@ -70,16 +74,15 @@ class TemplateMeta:
         errors: dict[str, str] = {}
         for name, fn in self.derived.items():
             try:
-                values[name] = fn(params)
+                value = fn(params)
             except Exception as e:
                 errors[name] = f"{type(e).__name__}: {e}"
                 continue
-        if values:
+            values[name] = value
             try:
-                for key, value in values.items():
-                    setattr(params, key, value)
-            except Exception:                  # 模型冻结等：退回不校验的拷贝
-                params = params.model_copy(update=values)
+                setattr(params, name, value)
+            except Exception:                  # 冻结/赋值校验模型：直写字段保同源
+                object.__setattr__(params, name, value)
         return values, errors
 
     def run(self, params: BaseModel, name: str = "") -> Any:

@@ -44,6 +44,7 @@ class GLParams(BaseModel):
     # —— 荷载（每根梁各自输入）——
     Mx: float = Field(
         100, label="弯矩设计值", unit="kN·m", group="荷载",
+        description="可正可负（负值表示反向弯矩），强度验算按应力幅值判定",
     )
 
 
@@ -51,7 +52,8 @@ class GLParams(BaseModel):
 def calc(p: GLParams) -> Probatrix:
     b = Probatrix(title="钢梁强度验算")
     fy = p.f                                   # 派生只读值：引擎按牌号查表后写回
-    sigma = p.Mx * 1e6 / (p.gamma_x * p.Wx)   # kN·m→N·mm：×1e6
+    # 弯矩取幅值：正负弯矩（反向受弯）同一截面同样验算，不允许 -M 因应力为负而「通过」
+    sigma = abs(p.Mx) * 1e6 / (p.gamma_x * p.Wx)   # kN·m→N·mm：×1e6
 
     b.h2("1. 计算条件")
     b.table(
@@ -67,8 +69,8 @@ def calc(p: GLParams) -> Probatrix:
     b.h2("2. 强度验算")
     b.derive(
         r"\sigma",
-        r"\dfrac{M_x}{\gamma_x W_x} \le f",
-        rf"\dfrac{{{p.Mx:g} \times 10^6}}{{{p.gamma_x:.2f} \times {p.Wx:,.0f}}} = {sigma:.1f}\ \mathrm{{N/mm^2}}",
+        r"\dfrac{|M_x|}{\gamma_x W_x} \le f",
+        rf"\dfrac{{\left|{p.Mx:g}\right| \times 10^6}}{{{p.gamma_x:.2f} \times {p.Wx:,.0f}}} = {sigma:.1f}\ \mathrm{{N/mm^2}}",
         cite=("GB 50017-2017", "4.1.1"),
     )
     b.check(

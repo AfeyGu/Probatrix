@@ -7,9 +7,10 @@ import sys
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from probatrix import Probatrix, Field, param_meta, template
+from probatrix.engine import run_template
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -94,6 +95,34 @@ class _BadDerived(BaseModel):
     f: float = Field(label="强度", derived=_f_demo)      # 派生项没给默认值
 
 
+class ChainedParams(BaseModel):
+    """链式派生：第二个派生值引用第一个（选牌号 → f → 0.9f）。"""
+
+    steel: str = Field("Q355B", choices=["Q235B", "Q355B"])
+    f: float = Field(0.0, label="强度 f", derived=_f_demo)
+    phi: float = Field(0.0, label="折减 φ", derived=lambda p: 0.9 * p.f)
+
+
+class FrozenParams(BaseModel):
+    """冻结模型：setattr 被拒，派生写回必须仍与界面读数同源。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    steel: str = Field("Q235B", choices=["Q235B"])
+    f: float = Field(305.0, label="强度 f", derived=lambda p: 215.0)
+
+
+class _UnknownGrade(BaseModel):
+    """自定义校验器会抛非 ValidationError 的模型（引擎兜底测试用）。"""
+
+    steel: str = "Q345B"
+
+    @field_validator("steel")
+    @classmethod
+    def must_be_known(cls, v: str) -> str:
+        raise KeyError("选筋表里没有这个牌号")
+
+
 def test_derived_requires_default() -> None:
     """派生项必须带默认值：它没有输入框，缺值会在校验期直接报错。"""
     with pytest.raises(TypeError, match="derived"):
@@ -130,6 +159,53 @@ def test_derived_failure_is_isolated() -> None:
     assert values == {} and "f" in errors          # 求值失败：该字段跳过并记原因
     assert params.f == -1.0                       # 保持默认值
     assert "跑了" in meta.run(params).to_markdown()
+
+
+def test_derived_chain_sees_written_values() -> None:
+    """链式派生按声明顺序求值即写回：第二个派生读到的是第一个生效后的值。"""
+    @template("链式派生")
+    def calc(p: ChainedParams) -> Probatrix:
+        return Probatrix().p(f"f={p.f:g}, φ={p.phi:g}")
+
+    meta = calc.__probatrix_template__
+    result = run_template(meta, {})
+    assert result.ok
+    assert result.derived == {"f": 305.0, "phi": 274.5}   # 0.9×305，不再是默认值 0
+    assert "f=305, φ=274.5" in result.md                 # 模板读到的与界面读数同源
+
+
+def test_derived_written_back_on_frozen_model() -> None:
+    """冻结模型（frozen=True）：写回退直写字段，界面读数与计算取值必须一致。"""
+    @template("冻结模型")
+    def calc(p: FrozenParams) -> Probatrix:
+        return Probatrix().check("应力", value=250.0, limit=p.f)
+
+    result = run_template(calc.__probatrix_template__, {})
+    assert result.derived == {"f": 215.0}
+    assert result.checks[0]["limit"] == 215.0    # 模板读到的是 215，不是默认值 305
+    assert result.all_ok is False                # 250 > 215：不允许假「满足」
+
+
+def test_validator_exception_is_contained() -> None:
+    """自定义校验器抛非 ValidationError（如查表 KeyError）：不逸出引擎。
+
+    run_template 的契约是永不抛异常——否则 /api/run-batch 一行坏参数会炸掉整批。
+    """
+    @template("未知牌号")
+    def calc(p: _UnknownGrade) -> Probatrix:     # noqa: ARG001
+        return Probatrix().p("不该跑到这里")
+
+    result = run_template(calc.__probatrix_template__, {"steel": "Q345B"})
+    assert result.ok is False
+    assert result.error_title == "参数校验失败"
+    assert "KeyError" in result.error
+
+
+def test_all_ok_none_without_checks() -> None:
+    """无验算项的计算书：all_ok 为 None（不适用），不是 False（不满足）。"""
+    assert Probatrix().all_ok is None
+    b = Probatrix().check("强度", value=1.0, limit=2.0)
+    assert b.all_ok is True
 
 
 # ----------------------------------------------------------------------
@@ -278,6 +354,12 @@ def test_example_gl_end_to_end() -> None:
     book2 = meta.run(meta.make_params({"Mx": 500}))
     assert book2.all_ok is False
     assert "**不满足**" in book2.to_markdown()
+
+    # 正负弯矩同幅值 → 同一结论（应力按 |M| 验算，负弯矩不许假「满足」）
+    book_neg = meta.run(meta.make_params({"Mx": -500}))
+    assert book_neg.all_ok is False
+    assert book_neg.checks[0].ratio == book2.checks[0].ratio
+    assert book_neg.checks[0].value == book2.checks[0].value
 
     with pytest.raises(ValidationError):
         meta.make_params({"Wx": 0})       # gt=0 生效
