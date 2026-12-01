@@ -112,6 +112,16 @@ class FrozenParams(BaseModel):
     f: float = Field(305.0, label="强度 f", derived=lambda p: 215.0)
 
 
+class AssignCheckedParams(BaseModel):
+    """赋值校验模型：派生值越界要被拒绝，不能绕过约束直写。"""
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    steel: str = Field("Q235B", choices=["Q235B"])
+    f: float = Field(10.0, label="强度 f", gt=0, derived=lambda p: -1.0)
+    s: float = Field(0.0, label="文本转数", derived=lambda p: "305")
+
+
 class _UnknownGrade(BaseModel):
     """自定义校验器会抛非 ValidationError 的模型（引擎兜底测试用）。"""
 
@@ -184,6 +194,33 @@ def test_derived_written_back_on_frozen_model() -> None:
     assert result.derived == {"f": 215.0}
     assert result.checks[0]["limit"] == 215.0    # 模板读到的是 215，不是默认值 305
     assert result.all_ok is False                # 250 > 215：不允许假「满足」
+
+
+def test_derived_assignment_violation_keeps_default() -> None:
+    """validate_assignment 拒绝越界派生值：按求值失败处理，不绕过约束直写。"""
+    @template("赋值校验模型")
+    def calc(p: AssignCheckedParams) -> Probatrix:
+        return Probatrix().check("应力", value=1.0, limit=p.f)
+
+    result = run_template(calc.__probatrix_template__, {})
+    assert result.derived == {"s": 305.0}       # 合法项照常写回
+    assert "f" in result.derived_errors         # -1 越界 gt=0：点名记失败
+    assert result.checks[0]["limit"] == 10.0    # 计算用默认值兜底，不是 -1
+    assert result.all_ok is True                # 1.0 ≤ 10：按默认值口径如实判定
+
+
+def test_derived_value_read_back_from_instance() -> None:
+    """界面读数回读自参数实例：lax 转换后显示与计算同份（字符串 "305" → 305.0）。"""
+    @template("回读模型")
+    def calc(p: AssignCheckedParams) -> Probatrix:      # noqa: ARG001
+        return Probatrix()
+
+    meta = calc.__probatrix_template__
+    params = meta.make_params({})
+    values, errors = meta.apply_derived(params)
+    assert "f" in errors and set(values) == {"s"}     # 越界的 f 记失败，只剩合法项
+    assert values["s"] == 305.0 and isinstance(values["s"], float)
+    assert params.s == 305.0                    # 计算读的就是这份
 
 
 def test_validator_exception_is_contained() -> None:

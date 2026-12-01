@@ -87,17 +87,19 @@ function derivedText(row, p) {
 
 // ---- Excel 粘贴：TSV → 可见参数列，从焦点格起向右铺开，行数不够自动补行 ----
 /** 焦点所在的表格位置：行下标（items）与可见参数列下标。
- *  表格首列是固定的「名称」列，不在参数列里；焦点不在参数格时按第一参数列算。 */
+ *  表格首列是固定的「名称」列、参数列之后是「操作」列——只有焦点落在参数列
+ *  上才返回位置；名称框、操作列、表头、表格外一律返回 null（放行原生粘贴，
+ *  否则按第 0 行第 0 列回退会把粘贴文本误写进第一行的参数）。 */
 function pasteOrigin(e) {
   const node = e.target instanceof Element ? e.target : document.activeElement
   const td = node?.closest?.('.el-table__body td')
   const tr = node?.closest?.('.el-table__body tr')
-  const rowIndex = tr?.parentElement
+  if (!td || !tr) return null
+  const rowIndex = tr.parentElement
     ? Array.prototype.indexOf.call(tr.parentElement.children, tr) : -1
-  return {
-    row: rowIndex >= 0 && rowIndex < items.value.length ? rowIndex : 0,
-    col: td?.cellIndex > 0 && td.cellIndex <= cols.value.length ? td.cellIndex - 1 : 0,
-  }
+  if (rowIndex < 0 || rowIndex >= items.value.length) return null
+  if (td.cellIndex <= 0 || td.cellIndex > cols.value.length) return null
+  return { row: rowIndex, col: td.cellIndex - 1 }
 }
 
 /** 布尔列：TRUE/FALSE/1/0/是/否（不分大小写）→ 布尔；认不出的保持原样 */
@@ -113,14 +115,12 @@ function onPaste(e) {
   if (readOnly.value) return
   const text = e.clipboardData?.getData('text/plain')
   if (!text) return
+  const start = pasteOrigin(e)
+  if (!start) return          // 焦点不在参数格（名称框/操作列/表格外）：放行原生粘贴
   // 只剪行尾换行：Excel 复制时行首空单元格要留住（那格占位，不把整行左移一格）
   const lines = text.replace(/\r?\n$/, '').split(/\r?\n/).filter(l => l)
   if (!lines.length) return
   e.preventDefault()
-
-  // 粘贴从焦点格开始沿可见列向右对齐、按焦点行向下铺开；
-  // 派生只读列占着位置但不写入（勾回来只是用来看，写进参数也会被模板按当前选择覆盖）
-  const start = pasteOrigin(e)
   const fields = cols.value.map(p => {
     const type = cellType(p)
     return {

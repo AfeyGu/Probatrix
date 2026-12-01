@@ -21,11 +21,15 @@ import inspect
 from dataclasses import dataclass, field
 from typing import Any, Callable, get_type_hints
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from .fields import derived_fields
 
 __all__ = ["TemplateMeta", "template"]
+
+#: 赋值被拒的错误类型中，属于「冻结限制」的（只防改、不否定这份值）。
+#: 只剩这类时写回退直写；混有其他类型（gt/le 等字段校验拒绝）按求值失败处理。
+_FROZEN_ERRORS = {"frozen_instance", "frozen_field"}
 
 
 @dataclass
@@ -61,11 +65,13 @@ class TemplateMeta:
 
         逐项「求值即写回」：声明顺序里排在后面的派生函数读到的是前面已生效
         的值，因此派生可以引用派生（链式）。写回是为了「界面显示的值」与
-        「计算读到的值」同源：模板 calc 里照常用 p.该字段 即可，不必再查一次表。
-        模型冻结（frozen）或赋值校验（validate_assignment）拒绝 setattr 时，退
-        object.__setattr__ 直写字段——派生值是模板自己算的，绝不允许「界面显示
-        一套、计算用另一套」。单个字段求值抛异常时跳过它——界面那一格标「默认
-        值」，计算继续（默认值兜底），不因为一个读数坏掉整份计算书。
+        「计算读到的值」同源：模板 calc 里照常用 p.该字段 即可，不必再查一次表；
+        界面读数回读自实例，赋值经 lax 转换（"305"→305.0）后显示与计算同份。
+        模型冻结（frozen）拒绝 setattr 时退 object.__setattr__ 直写——冻结只是
+        防改，不是拒绝这份派生值；validate_assignment 的字段校验拒绝（派生值
+        越界等）则按求值失败处理：该格保持默认值、记入 errors。单个字段求值
+        抛异常时同样跳过——界面那一格标「默认值」，计算继续（默认值兜底），
+        不因为一个读数坏掉整份计算书。
 
         返回值而不是挂在 self 上：一个 meta 被同模板的所有行、所有并发请求共用，
         状态挂在 meta 上会被别人覆盖。
@@ -78,11 +84,21 @@ class TemplateMeta:
             except Exception as e:
                 errors[name] = f"{type(e).__name__}: {e}"
                 continue
-            values[name] = value
             try:
                 setattr(params, name, value)
-            except Exception:                  # 冻结/赋值校验模型：直写字段保同源
+            except ValidationError as e:
+                kinds = {err["type"] for err in e.errors()}
+                if not kinds <= _FROZEN_ERRORS:
+                    # 赋值校验明确拒绝（如派生值越界 gt/le）：按求值失败处理，
+                    # 该格保持默认值并记原因——直写会绕过模型作者声明的约束。
+                    errors[name] = f"{type(e).__name__}: {e}"
+                    continue
+                object.__setattr__(params, name, value)  # 仅冻结限制：直写保同源
+            except Exception:
                 object.__setattr__(params, name, value)
+            # 界面读数回读自实例：赋值可能经 lax 转换（"305"→305.0），
+            # 计算读的就是实例上的这份，显示必须同一份。
+            values[name] = getattr(params, name)
         return values, errors
 
     def run(self, params: BaseModel, name: str = "") -> Any:
