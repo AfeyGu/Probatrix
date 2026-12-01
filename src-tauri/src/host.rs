@@ -2,7 +2,15 @@
 //!
 //! 协议（第一里程碑固定）：宿主以无窗口方式启动
 //! `python.exe -u -X utf8 -m probatrix.desktop --templates <目录>`，
-//! 后台在真正监听成功后向 stdout 刷新一行 `PROBATRIX_READY {"port":12345}`。
+//! 后台在真正监听成功后向 stdout 刷新一行
+//! `PROBATRIX_READY {"port":12345,"controller_token":"<43 个 URL 安全字符>"}`。
+//!
+//! `controller_token` 是本次运行的访问凭据，只在这一行 stdout 里出现过一次：宿主的日志、
+//! 错误提示、地址都不带它，日志里的就绪行被整体隐去（见 [`redact_ready`]）；它唯一的去处
+//! 是主 WebView 地址的 fragment（[`controller_fragment`]），由前端读取后自行保管。
+//! 实例登记文件（`%LOCALAPPDATA%/Probatrix/instances/<instance_id>.json`）由 Python 侧写，
+//! 只有公开字段，宿主不读也不写。
+//!
 //! 宿主关闭子进程 stdin（EOF）通知后台优雅停机，超过期限才强制终止自己启动的进程。
 //! stdout、stderr 全程排空进应用日志，失败提示只给结论与日志位置。
 
@@ -24,6 +32,10 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const READY_PREFIX: &str = "PROBATRIX_READY";
+/// 就绪凭据的固定长度：Python 侧 `secrets.token_urlsafe(32)` 恒为 43 个字符。
+const TOKEN_LEN: usize = 43;
+/// 主 WebView 地址 fragment 里携带控制凭据的键名（前端按此键读值）。
+pub const CONTROLLER_FRAGMENT: &str = "probatrix-controller";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 /// 轮询切片：让「应用退出」能在等待就绪的途中及时中断。
@@ -31,9 +43,34 @@ const POLL_SLICE: Duration = Duration::from_millis(200);
 /// 后台输出关闭后等它落定退出码的时间。
 const EXIT_GRACE: Duration = Duration::from_millis(1500);
 
+/// 后台就绪行的内容：监听端口与本次运行的访问凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyInfo {
+    pub port: u16,
+    /// 仅供主 WebView 的 fragment 使用，不得进日志、不得进地址日志、不得进错误提示。
+    pub controller_token: String,
+}
+
+impl ReadyInfo {
+    /// 界面地址（不含凭据）：给能力授权与日志用。
+    pub fn address(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.port)
+    }
+
+    /// 界面地址的 fragment 段（不含 `#`）：供 `Url::set_fragment` 传入。
+    pub fn fragment(&self) -> String {
+        controller_fragment(&self.controller_token)
+    }
+}
+
+/// 主 WebView 地址 `#...` 之后的内容：`probatrix-controller=<token>`。
+pub fn controller_fragment(token: &str) -> String {
+    format!("{CONTROLLER_FRAGMENT}={token}")
+}
+
 /// 启动结果：只剩「拿到端口」与「中文诊断」两种归宿。
 pub enum Startup {
-    Ready { port: u16 },
+    Ready { info: ReadyInfo },
     Failed { message: String },
 }
 
@@ -75,12 +112,12 @@ impl Host {
         let spawned = std::thread::Builder::new()
             .name("probatrix-startup".into())
             .spawn(move || match worker.run_startup(&exe_dir) {
-                Ok(port) => {
+                Ok(info) => {
                     if worker.stopping.load(Ordering::SeqCst) {
                         // 启动与退出撞车：不再导航，回收刚起来的后台。
                         worker.recycle();
                     } else {
-                        notify(Startup::Ready { port });
+                        notify(Startup::Ready { info });
                     }
                 }
                 Err(message) => {
@@ -98,7 +135,7 @@ impl Host {
         }
     }
 
-    fn run_startup(&self, exe_dir: &Path) -> Result<u16, String> {
+    fn run_startup(&self, exe_dir: &Path) -> Result<ReadyInfo, String> {
         let config = locate(exe_dir, env_value)?;
         self.note(&format!(
             "Python 运行环境：{}\n模板目录：{}\n工作目录：{}",
@@ -148,6 +185,8 @@ impl Host {
 
     /// 持续排空 stdout：既是日志来源，也是就绪行的通道。
     /// 接收端停止后仍继续读，避免后台写满管道而阻塞。
+    ///
+    /// 就绪行里的凭据不能进日志，所以写日志用的是隐去后的版本，通道里送的仍是原文。
     fn drain_stdout(&self, stdout: impl Read + Send + 'static) -> mpsc::Receiver<String> {
         let (tx, rx) = mpsc::channel();
         let log = Arc::clone(&self.log);
@@ -155,7 +194,7 @@ impl Host {
             .name("probatrix-stdout".into())
             .spawn(move || {
                 drain_lines(stdout, |line| {
-                    log.write("python:out", &line);
+                    log.write("python:out", &redact_ready(&line));
                     let _ = tx.send(line);
                 })
             });
@@ -184,7 +223,7 @@ impl Host {
         ready: mpsc::Receiver<String>,
         pid: u32,
         timeout: Duration,
-    ) -> Result<u16, String> {
+    ) -> Result<ReadyInfo, String> {
         let deadline = Instant::now() + timeout;
         loop {
             if self.stopping.load(Ordering::SeqCst) {
@@ -199,11 +238,11 @@ impl Host {
             }
             match ready.recv_timeout(POLL_SLICE.min(deadline - now)) {
                 Ok(line) => {
-                    // 就绪行非法时用 ? 把中文原因带回调用方。
+                    // 就绪行非法时用 ? 把中文原因带回调用方；凭据始终只在内存里往下传。
                     if let Some(parsed) = parse_ready(&line) {
-                        let port = parsed?;
-                        self.note(&format!("后台就绪，监听端口 {port}"));
-                        return Ok(port);
+                        let info = parsed?;
+                        self.note(&format!("后台就绪，监听端口 {}", info.port));
+                        return Ok(info);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -346,20 +385,86 @@ fn describe(status: ExitStatus) -> String {
     }
 }
 
-/// 解析 `PROBATRIX_READY {"port":12345}`；不是就绪行返回 None。
-/// 端口按非零 u16 校验，异常一律给出中文原因。
-fn parse_ready(line: &str) -> Option<Result<u16, String>> {
+/// 解析 `PROBATRIX_READY {"port":12345,"controller_token":"..."}`；不是就绪行返回 None。
+/// 端口按非零 u16 校验、凭据按固定长度的 URL 安全字符校验，异常一律给出中文原因。
+///
+/// 诊断文案里不回显就绪行原文：这一行带着访问凭据，文案最终会进日志与错误提示。
+fn parse_ready(line: &str) -> Option<Result<ReadyInfo, String>> {
     let rest = line.trim().strip_prefix(READY_PREFIX)?;
     let rest = rest.trim();
     let value: serde_json::Value = match serde_json::from_str(rest) {
         Ok(value) => value,
-        Err(_) => return Some(Err(format!("后台就绪信息不是有效 JSON：{rest}"))),
+        Err(_) => {
+            return Some(Err(
+                "后台就绪信息不是有效 JSON（原文含凭据，故不回显）。".into()
+            ))
+        }
     };
-    match value.get("port").and_then(|port| port.as_u64()) {
-        Some(port) if (1..=u16::MAX as u64).contains(&port) => Some(Ok(port as u16)),
-        Some(port) => Some(Err(format!("后台返回的端口无效：{port}"))),
-        None => Some(Err(format!("后台就绪信息缺少 port 字段：{rest}"))),
+    let port = match value.get("port").and_then(|port| port.as_u64()) {
+        Some(port) if (1..=u16::MAX as u64).contains(&port) => port as u16,
+        Some(port) => return Some(Err(format!("后台返回的端口无效：{port}"))),
+        None => return Some(Err("后台就绪信息缺少 port 字段。".into())),
+    };
+    let token = match value
+        .get("controller_token")
+        .and_then(|token| token.as_str())
+    {
+        Some(token) if is_urlsafe_token(token) => token.to_string(),
+        Some(_) => {
+            return Some(Err(format!(
+                "后台返回的 controller_token 不是 {TOKEN_LEN} 个 URL 安全字符（值不回显）。"
+            )))
+        }
+        None => return Some(Err("后台就绪信息缺少 controller_token 字段。".into())),
+    };
+    Some(Ok(ReadyInfo {
+        port,
+        controller_token: token,
+    }))
+}
+
+/// 凭据形态校验：`secrets.token_urlsafe(32)` 恒为 43 个 URL 安全字符。
+fn is_urlsafe_token(token: &str) -> bool {
+    token.len() == TOKEN_LEN
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// 日志用的就绪行：凭据换成占位符，其余原样返回。
+/// 非就绪行（模板 print、uvicorn 日志）不受影响。
+pub fn redact_ready(line: &str) -> String {
+    if !line.trim().starts_with(READY_PREFIX) {
+        return line.to_string();
     }
+    match parse_ready(line) {
+        Some(Ok(info)) => format!(
+            "{READY_PREFIX} {{\"port\":{},\"controller_token\":\"<已隐去>\"}}",
+            info.port
+        ),
+        _ => format!("{READY_PREFIX} （内容已隐去：就绪行含访问凭据）"),
+    }
+}
+
+/// 主 WebView 的导航地址：`http://127.0.0.1:<port>/#probatrix-controller=<token>`。
+/// 凭据只经 fragment 送达页面（fragment 不进 HTTP 请求），由前端读取后立即清掉。
+pub fn navigation_url(info: &ReadyInfo) -> Result<tauri::Url, String> {
+    let text = format!("{}#{}", info.address(), info.fragment());
+    tauri::Url::parse(&text).map_err(|err| {
+        format!(
+            "后台返回的端口无法组成界面地址：{}",
+            redact(&err.to_string(), &info.controller_token)
+        )
+    })
+}
+
+/// 上游错误文本里可能夹着完整地址（因而夹着凭据）：把凭据原文替换成占位符再往外报。
+/// 端口与地址其余部分照旧可见，诊断能力不损失。
+pub fn redact(text: &str, token: &str) -> String {
+    if token.is_empty() {
+        return text.to_string();
+    }
+    text.replace(token, "<已隐去>")
 }
 
 fn env_value(name: &str) -> Option<String> {

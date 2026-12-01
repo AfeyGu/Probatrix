@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use tauri::{ipc::CapabilityBuilder, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
-use crate::host::{Host, Startup};
+use crate::host::{Host, ReadyInfo, Startup};
 use crate::logging::Log;
 
 /// 宿主创建的 WebView 窗口标签。
@@ -66,7 +66,7 @@ fn main() {
                 let window = window.clone();
                 let log = Arc::clone(&log);
                 move |outcome| match outcome {
-                    Startup::Ready { port } => show_app(&window, &log, port),
+                    Startup::Ready { info } => show_app(&window, &log, &info),
                     Startup::Failed { message } => ui::show_error(&window, &message, log.path()),
                 }
             });
@@ -83,37 +83,51 @@ fn main() {
 }
 
 /// 启动页保留系统窗口边框。主页面挂载后，用本次实例的窗口权限切换到自绘顶栏。
-fn show_app(window: &tauri::WebviewWindow, log: &Log, port: u16) {
-    let address = format!("http://127.0.0.1:{port}/");
-    match tauri::Url::parse(&address) {
-        Ok(url) => {
-            let controls = CapabilityBuilder::new("main-window-controls")
-                .local(false)
-                .webview(WINDOW_LABEL)
-                .remote(address.clone())
-                .permission("core:window:allow-set-decorations")
-                .permission("core:window:allow-is-maximized")
-                .permission("core:window:allow-start-dragging")
-                .permission("core:window:allow-start-resize-dragging")
-                .permission("core:window:allow-internal-toggle-maximize")
-                .permission("core:window:allow-toggle-maximize")
-                .permission("core:window:allow-minimize")
-                .permission("core:window:allow-close");
-            if let Err(err) = window.app_handle().add_capability(controls) {
-                log.write("host", &format!("无法启用自绘顶栏：{err}"));
-            }
-            log.write("host", &format!("载入界面：{address}"));
-            if let Err(err) = window.navigate(url) {
-                let message = format!("无法载入界面地址 {address}：{err}");
-                log.write("host", &message);
-                ui::show_error(window, &message, log.path());
-            }
-        }
-        Err(err) => {
-            let message = format!("后台返回的端口无法组成界面地址：{err}");
+///
+/// 导航地址带一个 fragment（`#probatrix-controller=<token>`）：凭据因此不进任何 HTTP 请求，
+/// 只交给页面本体，由前端读取后立即清掉。日志与错误提示里只出现不带 fragment 的地址。
+fn show_app(window: &tauri::WebviewWindow, log: &Log, info: &ReadyInfo) {
+    // 能力授权按「来源」匹配，fragment 不参与，故这里传不带凭据的地址。
+    let address = info.address();
+    let url = match host::navigation_url(info) {
+        Ok(url) => url,
+        Err(message) => {
             log.write("host", &message);
             ui::show_error(window, &message, log.path());
+            return;
         }
+    };
+    let controls = CapabilityBuilder::new("main-window-controls")
+        .local(false)
+        .webview(WINDOW_LABEL)
+        .remote(address.clone())
+        .permission("core:window:allow-set-decorations")
+        .permission("core:window:allow-is-maximized")
+        .permission("core:window:allow-start-dragging")
+        .permission("core:window:allow-start-resize-dragging")
+        .permission("core:window:allow-internal-toggle-maximize")
+        .permission("core:window:allow-toggle-maximize")
+        .permission("core:window:allow-minimize")
+        .permission("core:window:allow-close");
+    let token = info.controller_token.clone();
+    if let Err(err) = window.app_handle().add_capability(controls) {
+        log.write(
+            "host",
+            &format!(
+                "无法启用自绘顶栏：{}",
+                host::redact(&err.to_string(), &token)
+            ),
+        );
+    }
+    log.write("host", &format!("载入界面：{address}"));
+    if let Err(err) = window.navigate(url) {
+        // 上游错误可能回显整条导航地址（含 fragment 里的凭据）：先按凭据替换再记日志与报错。
+        let message = format!(
+            "无法载入界面地址 {address}：{}",
+            host::redact(&err.to_string(), &token)
+        );
+        log.write("host", &message);
+        ui::show_error(window, &message, log.path());
     }
 }
 
