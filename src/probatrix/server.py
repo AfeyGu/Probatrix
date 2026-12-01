@@ -21,6 +21,7 @@
     GET    /api/hash-check               工程内模板 hash 与当前文件比对（失效提示）
     GET    /api/doc.css                  计算书文档排版 CSS（前端预览用）
     POST   /api/export/html              html → 自包含 HTML（KaTeX + 打印样式）
+    POST   /api/export/md               按需重算 → Markdown 导出物（预览响应不带 md）
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ import html
 import json
 import logging
 import re
+import secrets
 import webbrowser
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -111,6 +113,9 @@ class AppContext:
     loader: TemplateLoader
     project: Project = field(default_factory=new_project)
     project_lock: RLock = field(default_factory=RLock)
+    #: 本次服务进程的标识：浏览器把「保存文件句柄」绑定到它，服务重启后
+    #: 新会话不再沿用旧句柄，防止空白工程静默覆盖上一次保存的文件。
+    server_id: str = field(default_factory=lambda: secrets.token_hex(8))
 
     def ensure_template(self, template_id: str) -> TemplateEntry:
         entry = self.loader.entries.get(template_id)
@@ -247,12 +252,30 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
         entry = ctx.ensure_template(req.template_id)
         diagnostics = _show_diagnostics(request)
         results = []
+        seen_ids: set[str] = set()
         for i, item in enumerate(req.items):
+            if item.template_id != req.template_id:
+                # 一次批量只用一个模板：行内声明了别的模板还静默换算，
+                # 数字是错的却报成功，比直接拒绝危险得多。
+                raise HTTPException(
+                    422,
+                    f"第 {i + 1} 项声明的模板 {item.template_id} 与批次模板 "
+                    f"{req.template_id} 不一致，批量计算一次只用一个模板",
+                )
+            item_id = item.name or str(i)
+            if item_id in seen_ids:
+                # 结果按 id（默认取名称）返回：重名会让按 id 索引的调用方丢行
+                raise HTTPException(
+                    422,
+                    f"第 {i + 1} 项的名称「{item.name}」与前面的项重复，"
+                    "结果按名称返回会无法区分，请为每一项起唯一名称",
+                )
+            seen_ids.add(item_id)
             params = item.params
             if req.strict or item.strict:
                 params = agent_params(entry.meta, params, item.name or f"第 {i + 1} 项")
             result = run_template(entry.meta, params, name=item.name)
-            results.append({"id": item.name or str(i), **_result_json(result, diagnostics=diagnostics)})
+            results.append({"id": item_id, **_result_json(result, diagnostics=diagnostics)})
         return {"results": results}
 
     # ---- 工程 --------------------------------------------------------
@@ -264,6 +287,7 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
     def _doc(include_results: bool = False, *, diagnostics: bool = True) -> dict[str, Any]:
         doc = {
             "name": ctx.project.name,
+            "server_id": ctx.server_id,
             "items": [
                 {
                     "id": it.id, "name": it.name,
@@ -294,15 +318,38 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
             return params
         return {k: v for k, v in params.items() if k not in entry.meta.derived}
 
+    def _normalize_params(template_id: str, params: Any) -> dict[str, Any] | None:
+        """工程参数按模板 schema 规范化：类型统一（"FALSE"→false、"10"→10）、
+        补齐默认值、剔除派生与未知键（模板删参后不留在工程里的死键）。
+
+        校验失败返回 None：打开工程不该因为旧数据不合法而失败，调用方保留
+        原始值（该项计算时照常报错点名，人可改）。模板未加载的项同样跳过。
+        """
+        entry = ctx.loader.entries.get(template_id)
+        if entry is None or not isinstance(params, dict):
+            return None
+        try:
+            model = entry.meta.make_params(params)
+        except Exception:
+            return None
+        return model.model_dump(mode="json", exclude=set(entry.meta.derived))
+
     def _project_from_doc(doc: ProjectDoc) -> Project:
         proj = Project(name=doc.name, views=doc.views)
         for it in doc.items:
+            raw = it.get("params", {})
+            if not isinstance(raw, dict):
+                raise HTTPException(
+                    400, f"计算项 {it.get('name') or it.get('template_id') or '?'} 的参数必须是对象")
+            template_id = it.get("template_id", "")
+            normalized = _normalize_params(template_id, raw)
+            params = (normalized if normalized is not None
+                      else _drop_derived(template_id, raw))
             item = CalcItem(
                 name=it.get("name", ""),
-                template_id=it.get("template_id", ""),
+                template_id=template_id,
                 template_hash=it.get("template_hash", ""),
-                params=_drop_derived(it.get("template_id", ""),
-                                     it.get("params", {})),
+                params=params,
                 deps=it.get("deps", {}),
             )
             if it.get("id"):
@@ -365,7 +412,9 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
             except (ValueError, OSError) as error:
                 raise HTTPException(400, f"载入工程失败：{error}") from error
             for item in project.items:
-                item.params = _drop_derived(item.template_id, item.params)
+                normalized = _normalize_params(item.template_id, item.params)
+                item.params = (normalized if normalized is not None
+                               else _drop_derived(item.template_id, item.params))
             _set_project(project, new_identity=True)
             return _doc()
 
@@ -479,14 +528,21 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
     @app.get("/api/hash-check")
     def hash_check() -> dict[str, Any]:
         rows = []
+        file_hashes: dict[Path, str] = {}   # 同请求内按文件去重：200 行同模板也只读盘一次
         for it in ctx.project.items:
             entry = ctx.loader.entries.get(it.template_id)
             current = None
             if entry is not None:
-                try:
-                    current = file_hash(entry.file)   # 以磁盘上的当前文件为准
-                except OSError:
-                    current = None                    # 模板文件被删/不可读
+                cached = file_hashes.get(entry.file)
+                if cached is not None:
+                    current = cached
+                else:
+                    try:
+                        current = file_hash(entry.file)   # 以磁盘上的当前文件为准
+                    except OSError:
+                        current = None                    # 模板文件被删/不可读
+                    else:
+                        file_hashes[entry.file] = current
             rows.append({
                 "id": it.id, "template_id": it.template_id,
                 "stored": it.template_hash, "current": current,
@@ -512,6 +568,16 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
                 .replace("@@DOCSTYLE@@", DOC_CSS)
                 .replace("@@CONTENT@@", req.html))
         return {"html": page, "inline": str(req.inline_assets)}
+
+    @app.post("/api/export/md")
+    def export_md(req: RunReq, request: Request) -> dict[str, Any]:
+        """导出 Markdown：按需重算一次并渲染（/api/run 的响应不带 md，见
+        RunResult.md 的惰性说明——预览高频路径不背双份图文导出物）。"""
+        entry = ctx.ensure_template(req.template_id)
+        result = run_template(entry.meta, req.params, name=req.name)
+        if not result.ok:
+            raise HTTPException(422, f"{req.name or req.template_id}：{result.error_title}")
+        return {"md": result.md}
 
     # ---- 文档排版 CSS：前端预览与导出共用 docstyle.DOC_CSS ---------------
     @app.get("/api/doc.css")
@@ -610,7 +676,9 @@ def _result_json(r: RunResult, *, diagnostics: bool = True) -> dict[str, Any]:
     if not diagnostics:
         derived_errors = dict.fromkeys(derived_errors, "自动取值失败，本次计算使用默认值")
     return {
-        "ok": r.ok, "md": r.md, "html": r.html, "checks": r.checks,
+        # md 不在预览响应里：图文报告的 md 与 html 各带一份同图 base64，
+        # 每次计算都生成会让响应体近乎翻倍；导出 Markdown 走 /api/export/md。
+        "ok": r.ok, "html": r.html, "checks": r.checks,
         "metrics": r.metrics, "derived": r.derived,
         "derived_errors": derived_errors,
         "max_ratio": r.max_ratio, "all_ok": r.all_ok,

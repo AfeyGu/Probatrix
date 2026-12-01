@@ -112,7 +112,12 @@ class ItemEdit(BaseModel):
 
 def agent_params(meta: TemplateMeta, values: dict[str, Any], label: str, *,
                  previous: dict[str, Any] | None = None) -> dict[str, Any]:
-    """校验新提交的键，保留已有输入，并补齐模板默认值。"""
+    """校验新提交的键，保留已有输入，并补齐模板默认值。
+
+    入库/试算用的是规范化后的值（model_dump）：类型统一（"FALSE"→false）、
+    模板删掉的旧参数不留死键——工程里存什么，计算就读什么，不会出现
+    「界面按一套类型显示、计算按另一套解析」的分叉。
+    """
     fields = meta.params_model.model_fields
     unknown = values.keys() - fields.keys()
     derived = values.keys() & meta.derived.keys()
@@ -130,6 +135,4 @@ def agent_params(meta: TemplateMeta, values: dict[str, Any], label: str, *,
         choices = extra.get("choices") if isinstance(extra, dict) else None
         if name not in meta.derived and choices is not None and getattr(model, name) not in choices:
             raise HTTPException(422, f"{label}：{name} 必须是 {choices} 中的一个值")
-    missing = fields.keys() - inputs.keys() - meta.derived.keys()
-    defaults = model.model_dump(mode="json", include=missing, by_alias=False)
-    return {**defaults, **inputs}
+    return model.model_dump(mode="json", exclude=set(meta.derived))

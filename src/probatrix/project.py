@@ -96,18 +96,25 @@ def load_project(path: str | Path) -> Project:
         if not isinstance(it, dict) or not it.get("template_id"):
             raise ValueError(
                 f"工程文件损坏：第 {i + 1} 个计算项缺少 template_id（{path.name}）")
+        params = it.get("params", {})
+        if not isinstance(params, dict):
+            raise ValueError(
+                f"工程文件损坏：第 {i + 1} 个计算项的参数不是对象（{path.name}）")
         items.append(CalcItem(
             name=str(it.get("name", "")),
             template_id=it["template_id"],
             template_hash=it.get("template_hash", ""),
-            params=it.get("params", {}),
+            params=params,
             id=it.get("id") or uuid.uuid4().hex[:12],
             deps=it.get("deps", {}),
         ))
+    views = doc.get("views", {})
+    if not isinstance(views, dict):
+        raise ValueError(f"工程文件损坏：views 应为对象（{path.name}）")
     return Project(
         name=doc.get("name", "未命名工程"),
         items=items,
-        views=doc.get("views", {}),
+        views=views,
     )
 
 

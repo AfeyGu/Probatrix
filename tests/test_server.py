@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -90,10 +91,41 @@ def test_run_ok(client: TestClient) -> None:
     r = client.post("/api/run", json={"template_id": "gl.calc", "params": {}})
     data = r.json()
     assert data["ok"] is True and data["all_ok"] is True
-    assert "验算项" in data["md"]
+    assert "md" not in data                       # md 不在预览响应：导出走 /api/export/md
     assert data["checks"][0]["ratio"] == pytest.approx(0.443, abs=1e-3)
     # 派生只读值随结果返回：界面直接显示这一格，不依赖前端再查表
     assert data["derived"] == {"f": 215.0}
+
+
+def test_export_md_on_demand(client: TestClient) -> None:
+    """Markdown 是导出物：按需重算一次返回，预览高频响应不携带。"""
+    r = client.post("/api/export/md", json={"template_id": "gl.calc", "params": {}})
+    assert r.status_code == 200
+    md = r.json()["md"]
+    assert md.startswith("# ") and "验算项" in md
+    assert r.json() == {"md": md}
+    bad = client.post("/api/export/md",
+                      json={"template_id": "gl.calc", "params": {"Wx": 0}})
+    assert bad.status_code == 422            # 算不出来的项导出即报错，不产出半份 md
+
+
+def test_run_all_ok_none_without_checks(client: TestClient, tmp_path: Path) -> None:
+    """无验算项的模板（纯图文报告）：all_ok 为 None（不适用），不是不满足。"""
+    (tmp_path / "plain.py").write_text(
+        "from pydantic import BaseModel\n"
+        "from probatrix import Probatrix, template\n"
+        "class P(BaseModel):\n"
+        "    pass\n"
+        "@template('纯文本说明')\n"
+        "def calc(p: P):\n"
+        "    return Probatrix().p('只有说明，没有验算项')\n",
+        encoding="utf-8",
+    )
+    assert client.post("/api/templates/refresh").status_code == 200
+    data = client.post("/api/run",
+                       json={"template_id": "plain.calc", "params": {}}).json()
+    assert data["ok"] is True
+    assert data["checks"] == [] and data["all_ok"] is None and data["max_ratio"] is None
 
 
 def test_derived_not_stored_in_project(client: TestClient) -> None:
@@ -164,6 +196,32 @@ def test_run_batch(client: TestClient) -> None:
     assert results[2]["ok"] is False and "Wx" in results[2]["error"]
 
 
+def test_run_batch_rejects_template_mismatch(client: TestClient, tmp_path: Path) -> None:
+    """行内声明了别的模板：点名拒绝，而不是静默按批次模板算出错误结果。"""
+    (tmp_path / "other.py").write_text(
+        (EXAMPLES / "gl.py").read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    r = client.post("/api/run-batch", json={
+        "template_id": "gl.calc",
+        "items": [{"template_id": "other.calc", "name": "梁 1", "params": {}}],
+    })
+    assert r.status_code == 422
+    assert "other.calc" in r.json()["detail"] and "gl.calc" in r.json()["detail"]
+
+
+def test_run_batch_rejects_duplicate_names(client: TestClient) -> None:
+    """同名/空名混用导致结果 id 撞车：拒绝并点名，按 id 索引的调用方不会丢行。"""
+    r = client.post("/api/run-batch", json={
+        "template_id": "gl.calc",
+        "items": [
+            {"template_id": "gl.calc", "name": "梁 1", "params": {}},
+            {"template_id": "gl.calc", "name": "梁 1", "params": {"Mx": 500}},
+        ],
+    })
+    assert r.status_code == 422
+    assert "梁 1" in r.json()["detail"]
+
+
 # ----------------------------------------------------------------------
 # 工程
 # ----------------------------------------------------------------------
@@ -225,6 +283,25 @@ def test_hash_check_detects_file_edit_without_refresh(
     assert rows[0]["stale"] is True
 
 
+def test_hash_check_reads_each_file_once(client: TestClient, monkeypatch) -> None:
+    """同请求内按文件去重：200 项共用一个模板也只读盘一次（此前 200 次）。"""
+    row = _proj_doc()["items"][0]
+    doc = {"name": "N", "views": {}, "items": [dict(row, id=f"i{i}") for i in range(200)]}
+    client.put("/api/project", json=doc)
+
+    import probatrix.server as srv
+    calls = []
+    real = srv.file_hash
+
+    def counting(path):
+        calls.append(path)
+        return real(path)
+
+    monkeypatch.setattr(srv, "file_hash", counting)
+    rows = client.get("/api/hash-check").json()["items"]
+    assert len(rows) == 200 and len(calls) == 1
+
+
 def test_load_project_bad_file_400(client: TestClient, tmp_path: Path) -> None:
     """坏工程文件：400 + 可读原因（而非 500）。"""
     bad = tmp_path / "bad.pbproj"
@@ -232,6 +309,74 @@ def test_load_project_bad_file_400(client: TestClient, tmp_path: Path) -> None:
     r = client.post("/api/project/load", json={"path": str(bad)})
     assert r.status_code == 400
     assert "载入工程失败" in r.json()["detail"]
+
+
+def test_project_params_normalized_on_write(client: TestClient) -> None:
+    """工程参数入库前按模板 schema 规范化：类型统一、死键清除。
+
+    Excel 复制的 TRUE/FALSE、Agent 提交的字符串数字、模板删参后的旧键，
+    都不该让工程里存一套与计算分家的类型。
+    """
+    doc = {
+        "name": "N", "views": {},
+        "items": [{
+            "id": "i1", "name": "GL-1", "template_id": "gl.calc",
+            "template_hash": "h", "params": {"steel": "Q235B", "retired": 6.0},
+        }],
+    }
+    got = client.put("/api/project", json=doc).json()["items"][0]["params"]
+    assert "retired" not in got            # 模板已删的参数不留死键
+    assert got["Mx"] == 100 and got["gamma_x"] == 1.05    # 缺省键补齐完整值
+    assert isinstance(got["Mx"], float)
+
+    # 字符串数字/布尔：入库即转正类型（外部生成的 .pbproj 与 Agent 都可能带来）
+    doc["items"][0]["params"] = {"Mx": "500", "gamma_x": "1.05"}
+    got = client.put("/api/project", json=doc).json()["items"][0]["params"]
+    assert got["Mx"] == 500 and got["gamma_x"] == 1.05
+
+    # 类型对不上模板声明的：保留原样（打开工程不该失败），计算时照常报错
+    doc["items"][0]["params"] = {"Mx": "五百"}
+    r = client.put("/api/project", json=doc)
+    assert r.status_code == 200
+    assert r.json()["items"][0]["params"] == {"Mx": "五百"}
+
+
+def test_project_params_not_object_400(client: TestClient) -> None:
+    """params 不是对象（手改坏的工程）：PUT 与 load 都给 400，不给 500。"""
+    doc = {"name": "N", "views": {}, "items": [
+        {"id": "i1", "name": "GL-1", "template_id": "gl.calc",
+         "template_hash": "h", "params": [1, 2]},
+    ]}
+    r = client.put("/api/project", json=doc)
+    assert r.status_code == 400 and "参数必须是对象" in r.json()["detail"]
+
+
+def test_load_project_bad_params_views_400(client: TestClient, tmp_path: Path) -> None:
+    for key, bad in (("params", [1, 2]), ("views", [1, 2])):
+        doc = {
+            "format_version": 1, "name": "N", "views": {},
+            "items": [{
+                "id": "i1", "name": "GL-1", "template_id": "gl.calc",
+                "template_hash": "h", "params": {},
+            }],
+        }
+        if key == "params":
+            doc["items"][0]["params"] = bad
+        else:
+            doc["views"] = bad
+        path = tmp_path / f"bad_{key}.pbproj"
+        path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        r = client.post("/api/project/load", json={"path": str(path)})
+        assert r.status_code == 400, key
+        assert "工程文件损坏" in r.json()["detail"]
+
+
+def test_project_doc_carries_server_id(client: TestClient) -> None:
+    """GET /api/project 带本次进程的 server_id：前端把保存句柄绑定到它。"""
+    doc = client.get("/api/project").json()
+    assert doc["server_id"]
+    with TestClient(create_app(client.app.state.ctx.loader.directory)) as fresh:
+        assert fresh.get("/api/project").json()["server_id"] != doc["server_id"]
 
 
 def test_save_project_bad_dir_400(client: TestClient, tmp_path: Path) -> None:
@@ -265,11 +410,13 @@ def test_cors_foreign_origin_rejected(client: TestClient) -> None:
 # 导出 HTML
 # ----------------------------------------------------------------------
 def test_run_returns_html(client: TestClient) -> None:
-    """直通管线:/api/run 直接返回 html;md 仍保留为导出物。"""
+    """直通管线:/api/run 直接返回 html;md 按需从 /api/export/md 取。"""
     r = client.post("/api/run", json={"template_id": "gl.calc", "params": {}}).json()
     assert r["ok"] is True
     assert "<h1>" in r["html"] and "class='formula'" in r["html"]
-    assert r["md"].startswith("# ")
+    md = client.post("/api/export/md",
+                     json={"template_id": "gl.calc", "params": {}}).json()["md"]
+    assert md.startswith("# ")
 
 
 def test_export_html(client: TestClient) -> None:

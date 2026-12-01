@@ -406,7 +406,7 @@ def test_error_text_isolation(desk, tmp_path: Path) -> None:
         assert got["ok"] is False and got["error_title"] == "计算出错"
         assert got["error"] and "Traceback" not in got["error"]
         assert str(tmp_path) not in got["error"] and "SECRET" not in got["error"]
-        assert {"ok", "md", "html", "checks", "error_title", "error"} <= set(got)
+        assert {"ok", "html", "checks", "error_title", "error"} <= set(got)
         full = payload(human(session))           # 控制端照旧完整
         assert "Traceback" in full["error"] and "SECRET" in full["error"]
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as plain:
