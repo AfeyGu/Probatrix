@@ -54,24 +54,33 @@ Windows 桌面入口（src-tauri/）
 模板入口（examples/gl.py 或 examples/steel_report/template.py）
   → loader.py    目录扫描，importlib 导入（报错隔离到 errors，不打断其他文件），
                  收集 __probatrix_template__ 标记，填 template_id = "文件名或子目录名.函数名"，算入口的 sha256；
+                 入口源码读入即 compile+exec（不吃 .pyc 缓存，同秒等长修改刷新即生效）；
                  读模块级 __probatrix_requires__ 声明并查环境（find_spec），缺的记入 meta.missing_deps
-  → engine.py    run_template(meta, params_dict, name="")：校验（pydantic）→ 执行 → 永不抛异常，
+  → engine.py    run_template(meta, params_dict, name="")：校验（含自定义校验器抛的
+                 任意异常，一并归「参数校验失败」）→ 执行 → 永不抛异常，
                  失败时 traceback 原样进 RunResult.error（这是模板作者的调试界面）；
                  模板函数声明可选 name 形参时，计算项「名称」作项目编号传入
   → probatrix.py Probatrix Builder：formula/subs/check/cite/image/table/markdown → items；
-                 to_html() 直出 HTML（预览/导出用）、to_markdown() 纯导出物（下载阅读）；
+                 to_html() 直出 HTML（预览/导出用）、to_markdown() 惰性生成、
+                 仅供 /api/export/md（预览响应不携带，避免双份图文导出物）；
                  check() 一等公民：正文判定行 + 末尾自动「验算结论汇总」表 + max_ratio；
+                 all_ok 三态：无验算项 None（不适用）/ 全满足 True / 否则 False；
                  metric(name, 值)：批量表格附加指标列（不进正文，随 RunResult.metrics 到前端动态成列）
-  → server.py    FastAPI：/api/templates、/api/run(-batch)（响应含 html）、/api/project、
-                 /api/hash-check、/api/export/html（收前端拼好的 html）、/api/doc.css；
+  → server.py    FastAPI：/api/templates、/api/run(-batch)（响应含 html；md 是按需导出物，
+                 走 /api/export/md 重算一次）、/api/project（顶层带 server_id，前端把
+                 保存句柄绑定到它，服务重启即失效）、/api/hash-check（单请求内按文件
+                 去重）、/api/export/html、/api/doc.css；
                  桌面形态另有 /api/agent（见上方「桌面 Agent 协作」）；
                  静态托管 src/probatrix/web
-  → web/ (Vue3)  store.js 单一状态源；参数变更防抖 300ms 自动重算；工程 800ms 防抖回写服务端
-                 （刷新页面不丢）；预览直接用 run 返回的 html（KaTeX 扫描）；导出：HTML 走
-                 api.exportHtml（多项合并时前端拼 page-break div；勾选离线版则 inline_assets=true），
-                 Markdown 直接前端下载（md 为纯导出物，不参与渲染）；
+  → web/ (Vue3)  store.js 单一状态源；参数变更防抖 300ms 自动重算（改动即标脏，
+                 导出前按脏标记补算，防「改参后立即导出拿到旧结果」）；工程 800ms 防抖
+                 回写服务端（刷新页面不丢）；保存句柄绑定 server_id（服务重启后重选文件）；
+                 预览直接用 run 返回的 html（KaTeX 扫描）；导出：HTML 走
+                 api.exportHtml（多项合并时前端拼 page-break div；勾选离线版则 inline_assets=true，
+                 未包含项点名提示），Markdown 走 api.exportMd 服务端现算；
                  界面主题/离线偏好存 localStorage
-  → project.py   .pbproj 纯 JSON：items[{id,name,template_id,template_hash,params,deps}] + views
+  → project.py   .pbproj 纯 JSON：items[{id,name,template_id,template_hash,params,deps}] + views；
+                 写入口按模板 schema 规范化参数（类型统一、剔派生与死键；校验失败保留原样）
   → docstyle.py  计算书文档排版 CSS（.cb-doc）唯一定义处：预览经 /api/doc.css 加载，
                  导出模板注入 @@DOCSTYLE@@——保证所见即所得，不要在别处复制这份样式
 ```
@@ -89,7 +98,7 @@ Windows 桌面入口（src-tauri/）
   同目录的 `python/` 内含嵌入版 Python 3.12、pip、Probatrix、numpy/scipy/pandas/matplotlib/openpyxl。
   `examples/` 放模板，`docs/manual/` 是随包分发的用户手册（其余 `docs/` 子目录不进发行物）。wheel 供构建时安装进包内 Python。
   目标机需装 WebView2，解压即可离线使用内置示例。日志及 WebView2 缓存保存在本机应用数据目录。
-- **契约是产品核心**：模板作者只 import `Probatrix / Field / template` 三个名字（`src/probatrix/__init__.py`）。参数声明的 `label/unit/choices/group/batch_hidden/row/show_if/derived` 同时驱动前端表单、批量表格列、.pbproj 三处——改契约要三处一起考虑（batch_hidden：批量表格默认隐藏列，可在「列显隐」勾回；row：声明相邻且同标记的参数在单件表单并排一行；show_if：条件显隐小表达式，不满足时表单隐藏但值保留，批量侧降级为默认隐藏列——它只是界面提示，开关想改变计算需模板计算里自己分支；derived：只读派生值，引擎执行前求值并写回参数实例，界面显示与模板 `p.该参数` 同源，不进 .pbproj、不进统一设置与 Excel 粘贴、批量默认隐藏列）。
+- **契约是产品核心**：模板作者只 import `Probatrix / Field / template` 三个名字（`src/probatrix/__init__.py`）。参数声明的 `label/unit/choices/group/batch_hidden/row/show_if/derived` 同时驱动前端表单、批量表格列、.pbproj 三处——改契约要三处一起考虑（batch_hidden：批量表格默认隐藏列，可在「列显隐」勾回；row：声明相邻且同标记的参数在单件表单并排一行；show_if：条件显隐小表达式，不满足时表单隐藏但值保留，批量侧降级为默认隐藏列——它只是界面提示，开关想改变计算需模板计算里自己分支；derived：只读派生值，引擎执行前按声明顺序逐项求值并立即写回参数实例（后面的派生可引用前面的；frozen 模型直写保同源），界面显示与模板 `p.该参数` 同源，不进 .pbproj、不进统一设置与 Excel 粘贴、批量默认隐藏列）。
 - **编辑权是唯一入口**：桌面形态同一时刻只有一个编辑者（`agent.py` 的 `AgentSession`）。人的写操作要桌面窗口的控制器凭据 + 当前 `revision`；Agent 要一次人工放行的 token。放行时草稿与授权在同一把锁里原子提交（只改内存工程，不碰 `.pbproj`）；Agent 持权期间人的写操作与写入口一律 409，界面只读。Agent 端点只给一句话错误摘要，traceback 只留给人。细节见 `docs/架构全景.md` §6。
 - **模板内部统一 SI 基本单位**，`Field(unit=...)` 只管展示换算；不做自动单位引擎。
 - **统一设置是批量赋值操作**：每行 params 始终存完整值，无隐藏状态。
@@ -113,7 +122,7 @@ Windows 桌面入口（src-tauri/）
 
 - **store 里往 items 塞对象后必须返回数组里的元素**（`store.project.items[len-1]`）——push 进 reactive 数组的原始对象赋值会绕过代理、界面不刷新（数据对、显示错，极难排查）。
 - `web/src/main.js` 用独立导出的 `init()`，不是 `store.init()`。
-- 刷新/切模板后对无缓存结果的项要 `scheduleRun` 补算，否则导出报「没有可导出的结果」。切换模板与加项共用当前参数请求，晚到的旧选择不得覆盖新模板。
+- 刷新/切模板后预览仍靠 `scheduleRun` 补算无缓存结果的项；导出另有 `freshResultOf` 兜底（脏标记/无结果自动补算、在途等待），别让两条路径的语义分叉。切换模板与加项共用当前参数请求，晚到的旧选择不得覆盖新模板。
 - Element Plus 2.9 的 el-select 选中值不在 `input.value` 里，读 DOM 验证用 `.el-select__wrapper` 的 textContent。
 - **EP 的 el-scrollbar 滚动条默认 hover 才显示**（v-show 的 display:none）——要常显必须 `display:block !important`，只覆盖 opacity 无效；thumb 宽度由 EP 在 resize/scroll 时计算，改容器宽度后要触发 window resize 才会更新。
 - **BatchView 的控件类型函数是 `cellType`，SingleView 的是 `controlType`**——同名不同文件，混用会运行时白屏（踩过：统一设置弹窗空白）。

@@ -63,6 +63,10 @@ applyTheme(store.pref.theme)
 let templateSelection = null
 const runTimers = new Map()
 const runningRequests = new Map()
+// 参数已改、结果未重算的项：导出前据此补算，防止改参后立即导出拿到旧结果。
+// 手动重算模板不代用户触发，导出时点名提示。
+const dirtyIds = new Set()
+let serverId = ''                     // 本次服务进程的标识（后端 GET /api/project 带出）
 let syncTimer
 let projectRevision
 let projectQueue = Promise.resolve()
@@ -99,8 +103,9 @@ function syncDebounced() {
 // ---------------------------------------------------------------- 基础
 export async function init() {
   await loadTemplates()
-  await restoreFileHandle()
+  // 先取工程（含 server_id）再恢复保存句柄：句柄与会话绑定，比对要在拿到 id 之后
   await adoptProject(await api.getProject())
+  await restoreFileHandle()
   store.projectReady = true
   if (store.agent) setTimeout(pollAgent, 1000)
 }
@@ -332,6 +337,7 @@ function scheduleRun(itemId) {
 export function changeItem(itemId) {
   if (projectReadOnly()) return
   cancelItemRun(itemId)
+  dirtyIds.add(itemId)
   scheduleRun(itemId)
   syncDebounced()
 }
@@ -352,6 +358,7 @@ export async function runItem(itemId) {
   }
   if (runningRequests.get(itemId) !== request) return
   runningRequests.delete(itemId)
+  dirtyIds.delete(itemId)             // 这份结果（含失败）已对应当前参数
   store.results[itemId] = result
   store.runningIds.delete(itemId)
 }
@@ -437,6 +444,8 @@ async function adoptProject(doc, replaced = false) {
       store.staleIds.delete(item.id)
     }
   }
+  dirtyIds.clear()                       // 新工程快照：所有结果都视为对应当前参数
+  serverId = doc.server_id ?? ''
   const items = doc.items.map(item => unchanged.get(item.id) ?? item)
   store.project = { name: doc.name, items, views: doc.views ?? {} }
   for (const [id, result] of Object.entries(doc.results ?? {})) {
@@ -576,7 +585,12 @@ async function writeProjectTo(handle) {
 
 async function restoreFileHandle() {
   if (!fsPickSupported) return
-  try { fileHandle = (await idbGet('pbproj-handle')) || null } catch { fileHandle = null }
+  try {
+    const record = await idbGet('pbproj-handle')
+    // 句柄绑定服务会话：服务重启（server_id 变）后旧句柄属于上一次进程的工程，
+    // 沿用会把现在的工程静默写进别人的文件——丢弃，保存时重新选位置。
+    fileHandle = (record?.handle && record.server_id === serverId) ? record.handle : null
+  } catch { fileHandle = null }
 }
 
 /** 保存工程：有句柄则原地覆写；无句柄弹原生另存为。返回文件名，回退下载返回 null。 */
@@ -596,7 +610,7 @@ export async function saveProjectAs() {
     types: [PROJECT_FILE_TYPE],
   })
   await writeProjectTo(fileHandle)
-  await idbSet('pbproj-handle', fileHandle)
+  await idbSet('pbproj-handle', { handle: fileHandle, server_id: serverId })
   return fileHandle.name
 }
 
@@ -611,7 +625,7 @@ export async function openProjectFile(file) {
   await replaceProject(doc)
   if (handle) {
     fileHandle = handle
-    await idbSet('pbproj-handle', handle)
+    await idbSet('pbproj-handle', { handle, server_id: serverId })
   }
 }
 
@@ -638,44 +652,76 @@ async function htmlOf(html, title) {
   return page
 }
 
-export async function exportItemHtml(itemId) {
-  const r = store.results[itemId]
-  if (!r?.ok) throw new Error('该计算项还没有成功计算结果，先让它算完')
+/** 导出前保证结果对应当前参数：自动项补算/在途等待；手动重算模板不代用户触发。
+ *  返回 { result, reason }：reason 非空表示该项不能用（手动模板未重算等）。 */
+async function freshResultOf(itemId) {
   const item = store.project.items.find(i => i.id === itemId)
-  const page = await htmlOf(r.html, item.name)
+  if (!item) return { result: null, reason: '计算项不存在' }
+  const meta = store.templates.find(t => t.template_id === item.template_id)
+  if (dirtyIds.has(itemId) || !store.results[itemId]) {
+    if (meta?.manual) return { result: null, reason: '手动重算模板，参数已改未重算' }
+    await runItem(itemId)
+  } else if (store.runningIds.has(itemId)) {
+    const pending = runningRequests.get(itemId)
+    if (pending) await pending.catch(() => {})
+  }
+  return { result: store.results[itemId] ?? null }
+}
+
+export async function exportItemHtml(itemId) {
+  const item = store.project.items.find(i => i.id === itemId)
+  if (!item) return
+  const { result, reason } = await freshResultOf(itemId)
+  if (reason) throw new Error(`${item.name}：${reason}，请先重算`)
+  if (!result?.ok) throw new Error('该计算项还没有成功计算结果，先让它算完')
+  const page = await htmlOf(result.html, item.name)
   downloadFile(`${item.name}.html`, page, 'text/html')
 }
 
-/** 导出整个工程：各计算项按顺序合并，计算项之间分页。 */
+/** 导出整个工程：各计算项按顺序合并，计算项之间分页；未包含的项点名返回。 */
 export async function exportProjectHtml() {
   const parts = []
+  const skipped = []
   for (const item of store.project.items) {
-    const r = store.results[item.id]
-    if (!r?.ok) continue
-    parts.push(`<h1>${escHtml(item.name)}</h1>\n${r.html}`)
+    const { result, reason } = await freshResultOf(item.id)
+    if (reason) { skipped.push(`${item.name}（${reason}）`); continue }
+    if (!result?.ok) { skipped.push(`${item.name}（计算失败）`); continue }
+    parts.push(`<h1>${escHtml(item.name)}</h1>\n${result.html}`)
   }
-  if (!parts.length) throw new Error('没有可导出的计算结果，先完成计算')
+  if (!parts.length) {
+    throw new Error(skipped.length
+      ? `没有可导出的计算结果：${skipped.join('；')}`
+      : '没有可导出的计算结果，先完成计算')
+  }
   const page = await htmlOf(parts.join('\n<div class="page-break"></div>\n'),
     store.project.name)
   downloadFile(`${store.project.name || '工程'}.html`, page, 'text/html')
+  return { skipped }
 }
 
-/** 导出 Markdown：计算原文（md+LaTeX），无需转换、直接下载 */
+/** 导出 Markdown：md 是按需导出物，服务端按当前参数现算（预览响应不带 md）。 */
 export async function exportItemMd(itemId) {
-  const r = store.results[itemId]
-  if (!r?.ok) throw new Error('该计算项还没有成功计算结果，先让它算完')
   const item = store.project.items.find(i => i.id === itemId)
-  downloadFile(`${item.name}.md`, r.md, 'text/markdown')
+  if (!item) return
+  const { md } = await api.exportMd(item.template_id, item.params, item.name)
+  downloadFile(`${item.name}.md`, md, 'text/markdown')
 }
 
 export async function exportProjectMd() {
   const parts = []
+  const skipped = []
   for (const item of store.project.items) {
-    const r = store.results[item.id]
-    if (!r?.ok) continue
-    parts.push(r.md)                       // 每项首行已有 # 计算书标题
+    try {
+      const { md } = await api.exportMd(item.template_id, item.params, item.name)
+      parts.push(md)                       // 每项首行已有 # 计算书标题
+    } catch { skipped.push(item.name) }    // 算不出来的项点名，不静默丢
   }
-  if (!parts.length) throw new Error('没有可导出的计算结果，先完成计算')
+  if (!parts.length) {
+    throw new Error(skipped.length
+      ? `没有可导出的计算结果：${skipped.join('、')} 计算失败`
+      : '没有可导出的计算结果，先完成计算')
+  }
   downloadFile(`${store.project.name || '工程'}.md`,
     parts.join('\n\n<!-- pagebreak -->\n\n'), 'text/markdown')
+  return { skipped }
 }

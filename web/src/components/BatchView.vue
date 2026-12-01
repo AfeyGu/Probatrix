@@ -85,34 +85,63 @@ function derivedText(row, p) {
     : String(v)
 }
 
-// ---- Excel 粘贴：TSV → 可见参数列，行数不够自动补行 ----
+// ---- Excel 粘贴：TSV → 可见参数列，从焦点格起向右铺开，行数不够自动补行 ----
+/** 焦点所在的表格位置：行下标（items）与可见参数列下标。
+ *  表格首列是固定的「名称」列，不在参数列里；焦点不在参数格时按第一参数列算。 */
+function pasteOrigin(e) {
+  const node = e.target instanceof Element ? e.target : document.activeElement
+  const td = node?.closest?.('.el-table__body td')
+  const tr = node?.closest?.('.el-table__body tr')
+  const rowIndex = tr?.parentElement
+    ? Array.prototype.indexOf.call(tr.parentElement.children, tr) : -1
+  return {
+    row: rowIndex >= 0 && rowIndex < items.value.length ? rowIndex : 0,
+    col: td?.cellIndex > 0 && td.cellIndex <= cols.value.length ? td.cellIndex - 1 : 0,
+  }
+}
+
+/** 布尔列：TRUE/FALSE/1/0/是/否（不分大小写）→ 布尔；认不出的保持原样 */
+function coerceBool(v) {
+  const t = v.trim()
+  const lower = t.toLowerCase()
+  if (lower === 'true' || lower === '1' || t === '是') return true
+  if (lower === 'false' || lower === '0' || t === '否') return false
+  return t
+}
+
 function onPaste(e) {
   if (readOnly.value) return
   const text = e.clipboardData?.getData('text/plain')
   if (!text) return
-  const lines = text.trim().split(/\r?\n/).filter(l => l)
+  // 只剪行尾换行：Excel 复制时行首空单元格要留住（那格占位，不把整行左移一格）
+  const lines = text.replace(/\r?\n$/, '').split(/\r?\n/).filter(l => l)
   if (!lines.length) return
   e.preventDefault()
 
-  // 粘贴按当前可见列的位置对齐；派生只读列占着位置但不写入
-  // （勾回来只是用来看，写进参数也会被模板按当前选择覆盖）
-  const fields = cols.value.map(p => ({
-    name: p.name,
-    derived: p.derived === true,
-    coerce: cellType(p) === 'number'
-      ? v => { const n = Number(v); return Number.isNaN(n) ? v : n }
-      : v => v.trim(),
-  }))
+  // 粘贴从焦点格开始沿可见列向右对齐、按焦点行向下铺开；
+  // 派生只读列占着位置但不写入（勾回来只是用来看，写进参数也会被模板按当前选择覆盖）
+  const start = pasteOrigin(e)
+  const fields = cols.value.map(p => {
+    const type = cellType(p)
+    return {
+      name: p.name,
+      derived: p.derived === true,
+      coerce: type === 'number'
+        ? v => { const n = Number(v); return Number.isNaN(n) ? v : n }
+        : type === 'switch' ? coerceBool : v => v.trim(),
+    }
+  })
   const write = (item, cells) => {
-    fields.forEach((f, j) => {
-      if (cells[j] === undefined || f.derived) return
-      item.params[f.name] = f.coerce(cells[j])
+    cells.forEach((cell, j) => {
+      const f = fields[start.col + j]
+      if (!f || f.derived || cell === '') return    // 空单元格只占位，保留原值
+      item.params[f.name] = f.coerce(cell)
     })
   }
   let appended = 0
   lines.forEach((line, i) => {
     const cells = line.split('\t')
-    const item = items.value[i]
+    const item = items.value[start.row + i]
     if (!item) {
       addItem(templateId.value).then(created => {
         if (!created || readOnly.value) return
@@ -203,7 +232,7 @@ async function onExportRowMd(row) {
         <template v-if="summary.done">，已算 {{ summary.done }}</template>
         <template v-if="summary.bad">，<b class="bad">{{ summary.bad }} 行不满足</b></template>
       </span>
-      <span v-if="!readOnly" class="hint">支持从 Excel 直接 Ctrl+V 粘贴（按当前可见列对齐，行数不够自动补行）</span>
+      <span v-if="!readOnly" class="hint">支持从 Excel 直接 Ctrl+V 粘贴（从光标所在格起按可见列向右对齐，行数不够自动补行）</span>
     </div>
 
     <el-table :data="items" row-key="id" size="small" border
@@ -256,8 +285,10 @@ async function onExportRowMd(row) {
       <el-table-column label="结论" width="90">
         <template #default="{ row }">
           <el-tag v-if="store.results[row.id]?.ok" size="small"
-                  :type="store.results[row.id].all_ok ? 'success' : 'danger'">
-            {{ store.results[row.id].all_ok ? '满足' : '不满足' }}
+                  :type="store.results[row.id].all_ok === false ? 'danger'
+                    : store.results[row.id].all_ok === true ? 'success' : 'info'">
+            {{ store.results[row.id].all_ok === false ? '不满足'
+              : store.results[row.id].all_ok === true ? '满足' : '无验算' }}
           </el-tag>
           <el-tooltip v-else-if="store.results[row.id]" placement="top">
             <template #content>

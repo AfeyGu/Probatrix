@@ -55,4 +55,6 @@ export const api = {
   hashCheck: () => req('GET', '/api/hash-check'),
   exportHtml: (html, title, meta, inline_assets = false) =>
     req('POST', '/api/export/html', { html, title, meta, inline_assets }),
+  exportMd: (template_id, params, name = '') =>
+    req('POST', '/api/export/md', { template_id, params, name }, editorHeaders()),
 }

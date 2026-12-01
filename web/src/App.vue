@@ -118,8 +118,9 @@ async function onNewProject() {
 
 async function onExportProject() {
   try {
-    await exportProjectHtml()
-    ElMessage.success('已导出 HTML')
+    const { skipped } = await exportProjectHtml()
+    if (skipped.length) ElMessage.warning(`已导出其余项；未包含：${skipped.join('；')}`)
+    else ElMessage.success('已导出 HTML')
   } catch (e) {
     ElMessage.error(e.message)
   }
@@ -131,8 +132,9 @@ async function onHeaderMenu(cmd) {
     await setOfflineExport(!store.pref.offlineExport)
   } else if (cmd === 'md') {
     try {
-      await exportProjectMd()
-      ElMessage.success('已导出 Markdown')
+      const { skipped } = await exportProjectMd()
+      if (skipped.length) ElMessage.warning(`已导出其余项；未包含：${skipped.join('、')}（计算失败）`)
+      else ElMessage.success('已导出 Markdown')
     } catch (e) {
       ElMessage.error(e.message)
     }
