@@ -65,7 +65,7 @@ def Field(  # noqa: N802  # 对齐 pydantic.Field 命名
 ) -> FieldInfo:
     """pydantic.Field 的薄包装，把界面元信息收进 json_schema_extra。
 
-    声明即界面：label（中文名）、unit（单位，展示用）、choices（下拉选项）、
+    声明即界面：label（中文名）、unit（数值的录入与显示单位）、choices（下拉选项）、
     group（单项表单中的参数分组）、
     batch_hidden（True 时批量表格默认不显示该列，可在「列显隐」里勾回）、
     row（布局：声明相邻且同标记的参数在单件表单并排一行）、

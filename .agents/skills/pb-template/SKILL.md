@@ -25,7 +25,7 @@ description: >
 
 | 资源 | 用途 | 何时读 |
 |---|---|---|
-| `references/api.md` | **完整 API 速查**（Field / Probatrix / @template / 单位纪律 / 数字格式） | 阶段 3 写代码时随时查 |
+| `references/api.md` | **完整 API 速查**（Field / Probatrix / @template / 单位约定 / 数字格式） | 阶段 3 写代码时随时查 |
 | `references/anti-patterns.md` | 12 条反模式 + 写完模板的自检清单 | 阶段 3 写完跑一遍勾选 |
 | `references/test-patterns.md` | 两层测试：pytest 契约 + 起服务 curl 冒烟 | 阶段 4 |
 | `assets/skeleton.py` | 空白骨架（带 TODO 注释） | 阶段 3 起点 |
@@ -141,7 +141,7 @@ python assets/example-steel-beam.py
 
 ### 3.2 写法纪律（每写一行自检）
 细节查 `references/api.md`，要点速记：
-- **单位**：模板内部统一 SI 基本单位（N、mm、MPa、kN·m），换算写在算式旁（`p.Mx * 1e6`）；`Field(unit=...)` 只展示
+- 用 `Field(unit=...)` 标明数值的录入单位，并在算式旁显式换算到相容的计算单位。 [单位约定](references/api.md#6-单位约定)
 - **f-string + LaTeX**：用 `rf""`，LaTeX 的 `{}` 转义为 `{{}}`；公式内**不放千分位逗号**（被当间距）
 - **数字格式**：`:g` 避免 `100000000.0`；`:.1f` 给应力；`{{:,}}` 仅用于表格/文字
 - **必写项**：`return b`、每个模板至少一个 `check`（否则 `b.max_ratio` 为 `None`、批量视图无比值列）

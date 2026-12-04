@@ -35,7 +35,8 @@ Agent 宣布完成时顶栏只改一行提示——编辑权**不会**自动还�
 2. 申请：`POST /api/agent/requests`，请求体 `{"project_id": "...", "name": "批量填楼梯"}`，返回 `{"request_id": "...", "token": "..."}`。`name` 是给你在顶栏认出是谁申请用的。
 3. 等人放行：轮询 `GET /api/agent`，`active.id` 等于自己的 `request_id` 即拿到编辑权；期间 `pending` 是还在等人点头，核对它同样对得上自己的申请号。若 `pending` 消失或被换成别人的申请号（被拒）、或 `project_id` 变了（你新建或打开了工程），直接退出，别继续空转。
 4. 之后的写操作一律带请求头 `Authorization: Bearer <token>`。没有有效授权返回 403；任务已结束再写返回 409。
-5. 用 `GET /api/templates` 查模板，用 `GET /api/templates/{template_id}/schema` 查参数名、类型、默认值、单位和可选值。只读派生参数标 `derived: true`。表格标 `type: "table"`，并给出 `columns`、`min_rows` 与 `max_rows`。表格的值是按列字段名填写的有序对象数组，例如 `{"loads": [{"case": "工况 1", "axial": 80, "moment": 0}]}`。数值按 schema 里的参数约定填写，`unit` 用于显示。
+5. 用 `GET /api/templates` 查模板，用 `GET /api/templates/{template_id}/schema` 查参数名、类型、默认值、单位和可选值。只读派生参数标 `derived: true`。表格标 `type: "table"`，并给出 `columns`、`min_rows` 与 `max_rows`。表格的值是按列字段名填写的有序对象数组，例如 `{"loads": [{"case": "工况 1", "axial": 80, "moment": 0}]}`。
+   可编辑数值按字段 `unit` 标注的单位提交。比如跨度字段标 `m`，脚本从图纸读到 `6000 mm` 后应先换算，再提交 `6`。
    这份 schema 是模板加载时从**模板源码里的参数声明**生成的：作者用字段名和 `Field(label=…, unit=…, choices=…, derived=…)` 声明参数，服务端把它转成可读的清单。所以 Agent 查得到每个参数怎么填，**不需要读模板源码**——这是它能照着图纸数据直接填参的原因。取值是否越界不在 schema 里列出，填错时写入会被拒并点名参数。
 6. 加计算项：`POST /api/agent/items`
 

@@ -16,7 +16,7 @@
   Markdown（to_markdown）是纯导出物，供下载阅读，不参与渲染管线；
 - `**粗体**` 与行内公式 `$...$` 的用法见 docs/manual/06-计算书排版.md。
 - check() 是一等公民：正文逐项输出判定，末尾自动汇总「验算结论汇总」表；
-- 单位纪律：模板内部统一 SI 基本单位，Field(unit=...) 管输入/展示换算。
+- Field(unit=...) 声明录入单位。模板按公式选用相容的计算单位并显式换算。
 """
 
 from __future__ import annotations
