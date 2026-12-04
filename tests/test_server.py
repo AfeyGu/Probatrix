@@ -71,6 +71,68 @@ def test_template_schema(client: TestClient) -> None:
     assert "derived" not in params[2]
 
 
+def test_table_validation_is_independent_of_other_required_params(tmp_path: Path) -> None:
+    (tmp_path / "two.py").write_text('''
+from pydantic import BaseModel, ConfigDict, model_validator
+from probatrix import Field, Probatrix, template
+
+
+class Load(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    axial: float = Field(unit="N", ge=0)
+    note: str | None = None
+
+
+class Layer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    depth: float = Field(unit="m", gt=0)
+
+
+class Params(BaseModel):
+    loads: list[Load] = Field(table=True, min_length=1, max_length=2)
+    layers: list[Layer] = Field(table=True, min_length=1)
+    length: float = 3
+
+    @model_validator(mode="after")
+    def check_depth(self):
+        if sum(layer.depth for layer in self.layers) < self.length:
+            raise ValueError("土层厚度不足")
+        return self
+
+
+@template("表格参数")
+def calc(p: Params) -> Probatrix:
+    return Probatrix().p(", ".join(str(row.axial) for row in p.loads))
+''', encoding="utf-8")
+    with TestClient(create_app(tmp_path)) as client:
+        url = "/api/templates/two.calc"
+        schema = client.get(f"{url}/schema").json()
+        loads, layers, _ = schema["params"]
+        assert [field["type"] for field in (loads, layers)] == ["table", "table"]
+        assert loads["required"] and "default" not in loads
+        request = {"field": "loads", "template_hash": schema["hash"]}
+
+        def validate(rows):
+            return client.post(f"{url}/validate-table", json=request | {"value": rows}).json()
+
+        data = validate([{"axial": "10"}, {"axial": 0, "note": "工况 2"}])
+        assert data == {"errors": [], "value": [{"axial": 10.0, "note": None}, {"axial": 0.0, "note": "工况 2"}]}
+        assert validate([{"axial": 0}, {"axial": -1}])["errors"][0]["path"] == [1, "axial"]
+        assert validate([{"axial": 0, "retired": 6}])["errors"][0]["path"] == [0, "retired"]
+        for rows in ([], [{"axial": 0}] * 3):
+            assert validate(rows)["errors"][0]["path"] == []
+        stale = client.post(f"{url}/validate-table", json=request | {"value": data["value"], "template_hash": "old"})
+        assert stale.status_code == 409
+
+        run = {"template_id": "two.calc", "params": {"loads": data["value"]}}
+        assert client.post("/api/run", json=run).json()["parameter_errors"][0]["path"] == ["layers"]
+        run["params"]["layers"] = [{"depth": 2.0}]
+        invalid = client.post("/api/run", json=run).json()
+        assert not invalid["ok"] and "土层厚度不足" in invalid["parameter_errors"][0]["message"]
+        run["params"]["layers"].append({"depth": 1.0})
+        assert "10.0, 0.0" in client.post("/api/run", json=run).json()["html"]
+
+
 def test_template_404(client: TestClient) -> None:
     assert client.get("/api/templates/nope.calc/schema").status_code == 404
 
@@ -339,6 +401,49 @@ def test_project_params_normalized_on_write(client: TestClient) -> None:
     r = client.put("/api/project", json=doc)
     assert r.status_code == 200
     assert r.json()["items"][0]["params"] == {"Mx": "五百"}
+
+
+def test_project_preserves_original_tables_until_review(tmp_path: Path) -> None:
+    source = (EXAMPLES / "load_cases.py").read_text(encoding="utf-8")
+    template_path = tmp_path / "load_cases.py"
+    template_path.write_text(source, encoding="utf-8")
+    with TestClient(create_app(tmp_path)) as client:
+        tid = "load_cases.calc"
+        schema_url = f"/api/templates/{tid}/schema"
+        original_hash = client.get(schema_url).json()["hash"]
+        updated = source.replace('unit="kN"', 'unit="N"').replace(
+            '    case: str', '    factor: float = 1.0\n    case: str',
+        )
+        template_path.write_text(updated, encoding="utf-8")
+        assert client.post("/api/templates/refresh").status_code == 200
+        new_hash = client.get(schema_url).json()["hash"]
+        assert new_hash != original_hash
+
+        original = {"loads": [{"case": "旧工况", "axial": "80", "moment": 0}],
+                    "old_table": [{"depth": 10}]}
+        items = [
+            {"id": "old", "template_id": tid, "template_hash": original_hash, "params": original},
+            {"id": "unknown", "template_id": tid, "params": original},
+        ]
+        project = {"format_version": 1, "name": "旧版工程", "items": items}
+        path = tmp_path / "old.pbproj"
+        path.write_text(json.dumps(project, ensure_ascii=False), encoding="utf-8")
+        for response in (client.post("/api/project/load", json={"path": str(path)}),
+                         client.put("/api/project", json=project)):
+            assert response.status_code == 200
+            assert [item["params"] for item in response.json()["items"]] == [original, original]
+        rows = client.get("/api/hash-check").json()["items"]
+        assert all(row["stale"] and row["table_review"] and row["retired_tables"] == ["old_table"] for row in rows)
+        assert client.post("/api/project/save", json={"path": str(path)}).status_code == 200
+        assert json.loads(path.read_text(encoding="utf-8"))["items"][0]["params"] == original
+
+        trial = {"template_id": tid, "template_hash": original_hash, "params": original}
+        assert client.post("/api/run", json=trial).json()["error_title"] == "表格参数待复核"
+        assert client.post("/api/export/md", json=trial).status_code == 422
+        reviewed = trial | {"template_hash": new_hash, "params": {"loads": original["loads"]}}
+        saved = client.put("/api/project", json={"items": [reviewed]}).json()["items"][0]
+        assert saved["params"]["loads"] == [{"factor": 1.0, "case": "旧工况", "axial": 80.0, "moment": 0.0}]
+        assert client.post("/api/run", json=saved).json()["ok"] is True
 
 
 def test_project_params_not_object_400(client: TestClient) -> None:

@@ -3,8 +3,9 @@
 import { computed, ref, watch, nextTick } from 'vue'
 import renderMathInElement from 'katex/contrib/auto-render'
 import { store, activeItem, changeItem, runItem, exportItemHtml, exportItemMd, deleteItem,
-         projectReadOnly, paramText } from '../store'
+         projectReadOnly, paramText, applyTable, confirmTableReview } from '../store'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import TableEditor from './TableEditor.vue'
 
 const item = computed(() => activeItem())
 const readOnly = computed(projectReadOnly)
@@ -26,6 +27,36 @@ watch(groups, g => { openGroups.value = g.map(x => x.name) }, { immediate: true 
 
 const result = computed(() => store.results[item.value?.id] ?? null)
 const running = computed(() => item.value && store.runningIds.has(item.value.id))
+const retiredTables = computed(() => store.tableReviews.get(item.value?.id))
+const emptyPreview = computed(() => {
+  if (retiredTables.value) return '表格参数待复核'
+  if (readOnly.value) return '尚无计算结果'
+  if (store.schema?.params.some(field => field.type === 'table')) return '待重算'
+  return '尚无结果，修改参数即自动计算'
+})
+
+function tableIssues(field) {
+  return (result.value?.parameter_errors ?? [])
+    .filter(error => error.path[0] === field.name)
+    .map(error => ({ path: error.path.slice(1), message: error.message }))
+}
+
+function saveTable(field, rows) {
+  if (!applyTable(item.value, field.name, rows, store.schema.hash)) ElMessage.error('工程或模板已变更，请重新编辑表格')
+}
+
+async function acceptTemplate() {
+  const current = item.value
+  const hash = store.schema.hash
+  if (retiredTables.value.length) {
+    try {
+      await ElMessageBox.confirm('确认后，将从该计算项移除模板已删除的表格。', '确认模板变更', {
+        type: 'warning', confirmButtonText: '确认', cancelButtonText: '取消', closeOnClickModal: false,
+      })
+    } catch { return }
+  }
+  confirmTableReview(current, hash)
+}
 
 /** 派生只读参数：值由模板计算（结果里带回），界面不给输入框 */
 function isDerived(p) { return p.derived === true }
@@ -125,9 +156,10 @@ function evalShowIf(p) {
 function rowsOf(params) {
   const rows = []
   for (const p of params) {
-    if (!evalShowIf(p)) continue
+    // 隐藏表格时保留编辑器里的草稿。
+    if (p.type !== 'table' && !evalShowIf(p)) continue
     const last = rows[rows.length - 1]
-    if (p.row && last?.length && last[0].row === p.row) last.push(p)
+    if (p.type !== 'table' && p.row && last?.length && last[0].type !== 'table' && last[0].row === p.row) last.push(p)
     else rows.push([p])
   }
   return rows
@@ -141,16 +173,26 @@ function rowsOf(params) {
         <el-input v-model="item.name" class="item-name" placeholder="计算项名称"
                   aria-label="计算项名称" :readonly="readOnly" @change="onChanged" />
         <el-tag v-if="running" size="small" type="info">计算中…</el-tag>
-        <el-button size="small" @click="runItem(item.id)">重算</el-button>
+        <el-button size="small" :disabled="!!retiredTables" @click="runItem(item.id)">重算</el-button>
         <el-button size="small" @click="onExport">导出 HTML</el-button>
         <el-button size="small" @click="onExportMd">MD</el-button>
-        <el-button size="small" text type="danger" :disabled="readOnly" @click="onDelete">删除</el-button>
+        <el-button size="small" text type="danger" :disabled="readOnly || !!store.tableDrafts.size" @click="onDelete">删除</el-button>
+      </div>
+      <div v-if="retiredTables" class="review-tables">
+        <el-alert title="模板已改，请复核表格的列、单位和取值" type="warning" :closable="false" />
+        <details v-for="name in retiredTables" :key="name">
+          <summary>已移除的表格 {{ name }} · 查看原值</summary>
+          <pre>{{ JSON.stringify(item.params[name], null, 2) }}</pre>
+        </details>
+        <el-button v-if="!readOnly" size="small" :disabled="!!store.tableDrafts.size"
+                   @click="acceptTemplate">已复核，使用当前模板</el-button>
       </div>
 
       <el-collapse v-model="openGroups">
         <el-collapse-item v-for="g in groups" :key="g.name" :name="g.name">
           <template #title><span class="group-name">{{ g.name }}</span></template>
-          <div v-for="(r, i) in rowsOf(g.params)" :key="i"
+          <div v-for="r in rowsOf(g.params)" :key="r[0].name"
+               v-show="r[0].type !== 'table' || evalShowIf(r[0])"
                class="field-row" :style="{ '--n': r.length }">
             <div v-for="p in r" :key="p.name" class="field">
               <div class="field-label">
@@ -158,7 +200,11 @@ function rowsOf(params) {
                 <span v-if="p.unit" class="unit">（{{ p.unit }}）</span>
               </div>
               <!-- 派生只读值：看起来就是读数，不是坏掉的输入框 -->
-              <el-tooltip v-if="isDerived(p)" :content="derivedTip(p)" placement="top">
+              <TableEditor v-if="p.type === 'table'" :key="`${item.id}:${store.schema.hash}:${p.name}`"
+                           :field="p" :value="item.params[p.name]" :template-id="item.template_id"
+                           :template-hash="store.schema.hash" :readonly="readOnly" :issues="tableIssues(p)"
+                           @apply="rows => saveTable(p, rows)" />
+              <el-tooltip v-else-if="isDerived(p)" :content="derivedTip(p)" placement="top">
                 <div class="derived">
                   <span class="derived-val">{{ derivedText(p) }}</span>
                   <span class="derived-tag" :class="{ warn: derivedFailed(p) }">
@@ -196,7 +242,7 @@ function rowsOf(params) {
       <div v-show="result?.ok" ref="previewEl" class="doc-paper">
         <div class="cb-doc" v-html="previewHtml" />
       </div>
-      <el-empty v-if="!result" :description="readOnly ? '尚无计算结果' : '尚无结果，修改参数即自动计算'" />
+      <el-empty v-if="!result" :description="emptyPreview" />
     </div>
   </div>
 </template>
@@ -212,6 +258,10 @@ function rowsOf(params) {
 .field-row { display: grid;
              grid-template-columns: repeat(var(--n, 1), 1fr);
              gap: 0 12px; margin-bottom: 16px; align-items: start; }
+.field { min-width: 0; }
+.review-tables { margin-bottom: 12px; }
+.review-tables .el-button { margin-top: 8px; }
+.review-tables pre { max-height: 180px; overflow: auto; }
 .field-label { font-size: 13px; color: var(--cb-text-2); margin-bottom: 4px; }
 .unit { color: var(--cb-text-3); font-size: 12px; }
 .num { width: 100%; }

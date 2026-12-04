@@ -135,6 +135,29 @@ def revoke(client: TestClient, session: AgentSession, request_id: str) -> Any:
                        headers=human(session))
 
 
+def test_agent_preserves_each_items_table_and_respects_review(tmp_path: Path) -> None:
+    source = Path(__file__).resolve().parents[1] / "examples" / "load_cases.py"
+    (tmp_path / source.name).write_bytes(source.read_bytes())
+    session = AgentSession()
+    app = create_app(tmp_path, desktop=True, agent_session=session)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        tid = "load_cases.calc"
+        loads = [{"case": "共用", "axial": 80, "moment": 0}]
+        previous = item("待复核", {"loads": loads}, "old", tid)
+        token = hand_over(client, session, [previous])
+        added = bulk(client, token, [{"id": "a", "name": "A"}, {"id": "b", "name": "B"}],
+                     shared={"loads": loads}, tid=tid)
+        assert added.status_code == 201, added.text
+        assert patch(client, token, "old", {"params": {"loads": loads}}).status_code == 409
+        replacement = [{"case": "单项", "axial": "12", "moment": 1}]
+        updated = patch(client, token, "b", {"params": {"loads": replacement}})
+        assert updated.status_code == 200, updated.text
+        assert patch(client, token, "b", {"params": {"loads": []}}).status_code == 422
+        a, b = doc(client)["items"][1:]
+        assert a["params"]["loads"] == loads
+        assert b["params"]["loads"] == [{"case": "单项", "axial": 12.0, "moment": 1.0}]
+
+
 def test_permissions_and_handover(desk, tmp_path: Path) -> None:
     """未批准不可写（冒充 controller 无效）→ 人工写入需 controller+当前 rev → approve 把最新草稿与
     授权同锁提交 → 转交后人工写入口（含保存工程）全被挡。"""

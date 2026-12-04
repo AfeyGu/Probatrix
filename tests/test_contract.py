@@ -79,6 +79,33 @@ def test_param_meta_marks_derived() -> None:
     assert metas["f"]["label"] == "抗弯强度设计值 f"
 
 
+def test_table_metadata_and_default() -> None:
+    class Row(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        depth: float = Field(label="层厚", unit="m", gt=0)
+        remark: str | None = None
+
+    class Params(BaseModel):
+        layers: list[Row] = Field(default_factory=lambda: [Row(depth=2)], table=True,
+                                  min_length=1, max_length=8, group="地质条件")
+
+    table, = param_meta(Params)
+    assert table["type"] == "table"
+    assert (table["min_rows"], table["max_rows"], table["group"]) == (1, 8, "地质条件")
+    assert table["default"] == [{"depth": 2.0, "remark": None}]
+    depth, remark = table["columns"]
+    assert (depth["name"], depth["type"], depth["unit"], depth["required"]) == ("depth", "float", "m", True)
+    assert remark["nullable"] is True and remark["default"] is None
+
+    class InvalidParams(BaseModel):
+        layers: list[Row] = Field(default_factory=list, table=True, min_length=1)
+
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        param_meta(InvalidParams)
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        InvalidParams()
+
+
 def _boom(p) -> float:                            # noqa: ARG001
     raise ValueError("表里没有这个牌号")
 

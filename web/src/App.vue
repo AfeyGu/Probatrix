@@ -14,11 +14,13 @@ const fileInput = ref(null)
 const desktopWindow = shallowRef(null)
 const windowControls = ref(null)
 const readOnly = computed(projectReadOnly)
+const hasTableDraft = computed(() => store.tableDrafts.size > 0)
 const activeAgent = computed(() => store.agent?.active)
 const pendingAgent = computed(() => store.agent?.pending)
 const projectNotice = computed(() => {
   if (activeAgent.value?.completed) return `${activeAgent.value.name} 已完成，可以收回编辑权`
   if (activeAgent.value) return `${activeAgent.value.name} 持有编辑权，当前只读`
+  if (hasTableDraft.value) return '请先应用或取消表格中的修改'
   if (pendingAgent.value && hasDesktopController) {
     return `${pendingAgent.value.name} 请求编辑「${store.project.name}」`
   }
@@ -139,8 +141,12 @@ async function onHeaderMenu(cmd) {
       ElMessage.error(e.message)
     }
   } else if (cmd === 'refresh') {
-    await refreshTemplates()
-    ElMessage.success('模板已刷新')
+    try {
+      await refreshTemplates()
+      ElMessage.success('模板已刷新')
+    } catch (error) {
+      ElMessage.error(`刷新模板失败：${error.message}`)
+    }
   }
 }
 
@@ -169,6 +175,10 @@ async function onAddItem() {
 }
 
 async function onPickItem(group, item) {
+  if (hasTableDraft.value) {
+    ElMessage.info('请先应用或取消表格中的修改')
+    return
+  }
   if (group.id !== '?' && !(await onSelectTemplate(group.id))) return
   store.activeItemId = item.id
   setView('single')
@@ -189,20 +199,20 @@ function ratioOf(item) {
                   aria-label="工程名" :readonly="readOnly" @change="touch" />
       </div>
       <div class="hgroup">
-        <el-button :disabled="readOnly" @click="onNewProject">新建</el-button>
+        <el-button :disabled="readOnly || hasTableDraft" @click="onNewProject">新建</el-button>
         <input ref="fileInput" type="file" :accept="PROJECT_FILE_SUFFIX" hidden @change="onOpenFile" />
-        <el-button :disabled="readOnly" @click="onOpenProject">打开</el-button>
-        <el-button :disabled="readOnly" @click="onSaveProject">保存工程</el-button>
+        <el-button :disabled="readOnly || hasTableDraft" @click="onOpenProject">打开</el-button>
+        <el-button :disabled="readOnly || hasTableDraft" @click="onSaveProject">保存工程</el-button>
       </div>
       <div class="hgroup">
         <el-select v-model="store.currentTemplateId" class="tpl-select"
-                   placeholder="选择模板" @change="onSelectTemplate">
+                   placeholder="选择模板" :disabled="hasTableDraft" @change="onSelectTemplate">
           <el-option v-for="t in store.templates" :key="t.template_id"
                      :value="t.template_id"
                      :label="t.name + (t.missing_deps && t.missing_deps.length ? '（缺依赖：' + t.missing_deps.join('、') + '）' : '')" />
         </el-select>
         <el-radio-group v-model="store.viewMode" class="view-switch" aria-label="计算视图"
-                        :data-mode="store.viewMode" @change="setView">
+                        :data-mode="store.viewMode" :disabled="hasTableDraft" @change="setView">
           <el-radio-button value="single">单项</el-radio-button>
           <el-radio-button value="batch">批量</el-radio-button>
         </el-radio-group>
@@ -231,7 +241,7 @@ function ratioOf(item) {
                 {{ store.pref.offlineExport ? '✓ ' : '' }}导出离线版（内嵌公式字体，约 0.7 MB）
               </el-dropdown-item>
               <el-dropdown-item command="md" divided>导出 Markdown（.md 计算原文）</el-dropdown-item>
-              <el-dropdown-item command="refresh" :disabled="readOnly" divided>刷新模板</el-dropdown-item>
+              <el-dropdown-item command="refresh" :disabled="readOnly || hasTableDraft" divided>刷新模板</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
@@ -246,7 +256,7 @@ function ratioOf(item) {
         <el-button v-if="activeAgent" :loading="store.handingOff"
                    @click="onAgentDecision(revokeAgentEdit, activeAgent.id)">收回编辑权</el-button>
         <template v-else-if="pendingAgent">
-          <el-button :loading="store.handingOff"
+          <el-button :loading="store.handingOff" :disabled="hasTableDraft"
                      @click="onAgentDecision(approveAgentEdit, pendingAgent.id)">允许编辑</el-button>
           <el-button :disabled="store.handingOff"
                      @click="onAgentDecision(revokeAgentEdit, pendingAgent.id)">拒绝</el-button>
@@ -266,7 +276,7 @@ function ratioOf(item) {
         <div class="aside-head">
           <span>计算项</span>
           <el-button size="small"
-                     :disabled="readOnly || !store.currentTemplateId"
+                     :disabled="readOnly || hasTableDraft || !store.currentTemplateId"
                      @click="onAddItem">
             ＋ 加一项
           </el-button>

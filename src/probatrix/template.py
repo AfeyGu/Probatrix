@@ -23,7 +23,7 @@ from typing import Any, Callable, get_type_hints
 
 from pydantic import BaseModel, ValidationError
 
-from .fields import derived_fields
+from .fields import TableParameter, derived_fields, table_parameters
 
 __all__ = ["TemplateMeta", "template"]
 
@@ -46,6 +46,7 @@ class TemplateMeta:
     requires: list[str] = field(default_factory=list)     # 模板声明的第三方库（import 名）
     missing_deps: list[str] = field(default_factory=list) # 环境检查后缺失的库（加载时填）
     derived: dict[str, Callable[[Any], Any]] = field(default_factory=dict)  # 派生只读参数
+    tables: dict[str, TableParameter] = field(default_factory=dict)
 
     def make_params(self, data: dict[str, Any]) -> BaseModel:
         """用参数 JSON 构造参数实例（校验失败抛 pydantic.ValidationError）。
@@ -144,6 +145,7 @@ def template(
             manual=manual,
             accepts_name="name" in inspect.signature(func).parameters,
             derived=derived,
+            tables=table_parameters(params_model),
         )
         return func
 

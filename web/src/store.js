@@ -8,6 +8,7 @@
  */
 import { reactive } from 'vue'
 import { api, hasDesktopController } from './api'
+import { cloneTable } from './tableInput'
 
 // 工程文件版本与 src/probatrix/project.py 的 FORMAT_VERSION 同步。
 const PROJECT_FORMAT_VERSION = 1
@@ -21,6 +22,8 @@ export const store = reactive({
   templates: [],
   loaderErrors: [],
   staleIds: new Set(),           // 模板 hash 已变的计算项 id
+  tableReviews: new Map(),       // 计算项 id → 待复核的旧表格参数名
+  tableDrafts: new Set(),        // 尚未应用的表格编辑器
 
   currentTemplateId: '',
   schema: null,                  // {params: [...], name, manual, hash, ...}
@@ -140,16 +143,35 @@ export async function loadTemplates() {
 
 export async function refreshTemplates() {
   if (projectReadOnly()) return
-  const data = await queueProjectAction(() => api.refreshTemplates(projectRevision))
-  store.templates = data.templates
-  store.loaderErrors = data.errors
-  await refreshStale()
-  if (store.currentTemplateId && !store.templates.some(t => t.template_id === store.currentTemplateId)) {
-    // 当前模板被删/改名：切到第一个可用的
-    if (store.templates.length) await selectTemplate(store.templates[0].template_id)
-  } else if (store.currentTemplateId) {
-    store.schema = await api.schema(store.currentTemplateId)
+  checkTableDrafts()
+  let fallback
+  let refreshed = false
+  store.handingOff = true
+  clearTimeout(syncTimer)
+  try {
+    await queueProjectAction(async () => {
+      // 提交已应用的参数，让版本检查也覆盖尚在防抖队列里的计算项。
+      receiveAgentState(await api.putProject(currentDoc(), projectRevision))
+      const data = await api.refreshTemplates(projectRevision)
+      store.templates = data.templates
+      store.loaderErrors = data.errors
+      await refreshStale()
+      store.saveError = ''
+    })
+    const current = store.currentTemplateId
+    if (current && store.templates.some(t => t.template_id === current)) {
+      const schema = await api.schema(current)
+      if (store.currentTemplateId === current) store.schema = schema
+      prepareVisibleItems()
+    } else if (current && store.templates.length) {
+      fallback = store.templates[0].template_id
+    }
+    refreshed = true
+  } finally {
+    store.handingOff = false
+    if (!refreshed) syncDebounced()
   }
+  if (fallback) await selectTemplate(fallback)
 }
 
 export async function selectTemplate(templateId, createDefault = true) {
@@ -224,7 +246,10 @@ export async function addItem(templateId) {
   const params = {}
   // 派生只读值不进工程文件：它由模板按当前选择算出来。
   // 存了旧值，模板换表后那份数会留在工程里误导人。
-  for (const p of schema.params) if (!p.derived) params[p.name] = p.default
+  for (const p of schema.params) {
+    if (p.derived || (p.type === 'table' && !Object.hasOwn(p, 'default'))) continue
+    params[p.name] = p.type === 'table' ? cloneTable(p.default) : p.default
+  }
   const item = {
     id: crypto.randomUUID().replace(/-/g, '').slice(0, 12),
     name: defaultItemName(templateId, count),
@@ -259,6 +284,8 @@ export function copyItem(id) {
     name: src.name + '-副本',
   }
   store.project.items.splice(idx + 1, 0, copy)
+  if (store.staleIds.has(id)) store.staleIds.add(copy.id)
+  if (store.tableReviews.has(id)) store.tableReviews.set(copy.id, store.tableReviews.get(id).slice())
   store.activeItemId = copy.id
   scheduleRun(copy.id)
   syncDebounced()
@@ -280,6 +307,8 @@ export function deleteItem(id) {
   const idx = store.project.items.findIndex(i => i.id === id)
   if (idx < 0) return
   store.project.items.splice(idx, 1)
+  store.staleIds.delete(id)
+  store.tableReviews.delete(id)
   clearItemResult(id)
   syncDebounced()
   if (store.activeItemId === id) {
@@ -347,7 +376,7 @@ export async function runItem(itemId) {
   if (!item) return
   clearTimeout(runTimers.get(itemId))
   runTimers.delete(itemId)
-  const request = api.run(item.template_id, item.params, item.name)
+  const request = api.run(item.template_id, item.params, item.name, item.template_hash)
   runningRequests.set(itemId, request)
   store.runningIds.add(itemId)
   let result
@@ -372,9 +401,38 @@ export async function runAll(templateId) {
 export function applyToAll(templateId, fields) {
   if (projectReadOnly()) return
   for (const item of itemsOf(templateId)) {
-    Object.assign(item.params, fields)
+    for (const [name, value] of Object.entries(fields)) {
+      if (Array.isArray(value)) {
+        item.params[name] = cloneTable(value)
+        delete store.results[item.id]
+      } else {
+        item.params[name] = value
+      }
+    }
     changeItem(item.id)
   }
+}
+
+export function applyTable(item, field, value, hash) {
+  if (projectReadOnly() || store.schema?.hash !== hash || store.schema.template_id !== item.template_id
+      || !store.project.items.includes(item) || item.template_id !== store.currentTemplateId) return false
+  item.params[field] = cloneTable(value)
+  delete store.results[item.id]
+  changeItem(item.id)
+  return true
+}
+
+export function confirmTableReview(item, hash) {
+  if (projectReadOnly() || store.tableDrafts.size || store.schema?.hash !== hash
+      || !store.project.items.includes(item) || item.template_id !== store.currentTemplateId) return
+  const retired = store.tableReviews.get(item.id)
+  if (!retired) return
+  for (const name of retired) delete item.params[name]
+  item.template_hash = hash
+  store.tableReviews.delete(item.id)
+  store.staleIds.delete(item.id)
+  delete store.results[item.id]
+  changeItem(item.id)
 }
 
 // ---------------------------------------------------------------- 列显隐
@@ -416,6 +474,11 @@ export async function refreshStale() {
   try {
     const { items } = await api.hashCheck()
     store.staleIds = new Set(items.filter(i => i.stale).map(i => i.id))
+    store.tableReviews = new Map(items.filter(i => i.table_review).map(i => [i.id, i.retired_tables]))
+    for (const id of store.tableReviews.keys()) {
+      const result = store.results[id]
+      if (result?.ok || store.runningIds.has(id)) clearItemResult(id)
+    }
   } catch { /* 工程为空等，忽略 */ }
 }
 
@@ -470,6 +533,7 @@ async function adoptProject(doc, replaced = false) {
 
 async function replaceProject(doc) {
   if (projectReadOnly()) throw new Error('当前工程处于只读状态')
+  checkTableDrafts()
   store.handingOff = true
   clearTimeout(syncTimer)
   let replaced = false
@@ -487,8 +551,13 @@ async function replaceProject(doc) {
   }
 }
 
+function checkTableDrafts() {
+  if (store.tableDrafts.size) throw new Error('请先应用或取消表格中的修改')
+}
+
 export async function approveAgentEdit(requestId) {
   if (!hasDesktopController || projectReadOnly()) return
+  checkTableDrafts()
   store.handingOff = true
   clearTimeout(syncTimer)
   try {
@@ -596,6 +665,7 @@ async function restoreFileHandle() {
 /** 保存工程：有句柄则原地覆写；无句柄弹原生另存为。返回文件名，回退下载返回 null。 */
 export async function saveProjectAs() {
   if (projectReadOnly()) throw new Error('当前工程处于只读状态')
+  checkTableDrafts()
   if (!fsPickSupported) {
     downloadFile(`${store.project.name || '工程'}${PROJECT_FILE_SUFFIX}`, JSON.stringify(projectFileDoc(), null, 2))
     return null
@@ -637,9 +707,9 @@ export async function newBlankProject() {
 }
 
 // ---------------------------------------------------------------- 导出
-function metaFields() {
+function metaFields(projectName) {
   return {
-    工程名称: store.project.name,
+    工程名称: projectName,
     导出日期: new Date().toISOString().slice(0, 10),
   }
 }
@@ -647,43 +717,52 @@ function metaFields() {
 const escHtml = (s) => s.replace(/[&<>"']/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 
-async function htmlOf(html, title) {
-  const { html: page } = await api.exportHtml(html, title, metaFields(), store.pref.offlineExport)
+async function htmlOf(html, title, projectName) {
+  const { html: page } = await api.exportHtml(html, title, metaFields(projectName), store.pref.offlineExport)
   return page
 }
 
-/** 导出前保证结果对应当前参数：自动项补算/在途等待；手动重算模板不代用户触发。
- *  返回 { result, reason }：reason 非空表示该项不能用（手动模板未重算等）。 */
-async function freshResultOf(itemId) {
-  const item = store.project.items.find(i => i.id === itemId)
-  if (!item) return { result: null, reason: '计算项不存在' }
-  const meta = store.templates.find(t => t.template_id === item.template_id)
-  if (dirtyIds.has(itemId) || !store.results[itemId]) {
-    if (meta?.manual) return { result: null, reason: '手动重算模板，参数已改未重算' }
-    await runItem(itemId)
-  } else if (store.runningIds.has(itemId)) {
-    const pending = runningRequests.get(itemId)
-    if (pending) await pending.catch(() => {})
+/** 使用导出时的参数快照。等待在途计算，或补算自动项。 */
+async function freshResultOf(snapshot) {
+  const { id } = snapshot
+  const item = store.project.items.find(i => i.id === id)
+  if (!item) return { reason: '计算项不存在' }
+  const expected = JSON.stringify(snapshot)
+  const matchesSnapshot = () => store.project.items.includes(item) && JSON.stringify(toRawItem(item)) === expected
+  if (!matchesSnapshot()) return { reason: '导出准备期间参数已改变' }
+  if (store.tableReviews.has(id)) return { reason: '表格参数待复核' }
+  const pending = runningRequests.get(id)
+  if (pending) {
+    await pending.catch(() => {})
+  } else if (dirtyIds.has(id) || !store.results[id]) {
+    const meta = store.templates.find(t => t.template_id === snapshot.template_id)
+    if (meta?.manual) return { reason: '手动重算模板，参数已改未重算' }
+    await runItem(id)
   }
-  return { result: store.results[itemId] ?? null }
+  if (dirtyIds.has(id) || !matchesSnapshot()) return { reason: '导出准备期间参数已改变' }
+  if (store.tableReviews.has(id)) return { reason: '表格参数待复核' }
+  return { result: store.results[id] }
 }
 
 export async function exportItemHtml(itemId) {
   const item = store.project.items.find(i => i.id === itemId)
   if (!item) return
-  const { result, reason } = await freshResultOf(itemId)
-  if (reason) throw new Error(`${item.name}：${reason}，请先重算`)
+  const snapshot = toRawItem(item)
+  const projectName = store.project.name
+  const { result, reason } = await freshResultOf(snapshot)
+  if (reason) throw new Error(`${snapshot.name}：${reason}`)
   if (!result?.ok) throw new Error('该计算项还没有成功计算结果，先让它算完')
-  const page = await htmlOf(result.html, item.name)
-  downloadFile(`${item.name}.html`, page, 'text/html')
+  const page = await htmlOf(result.html, snapshot.name, projectName)
+  downloadFile(`${snapshot.name}.html`, page, 'text/html')
 }
 
 /** 导出整个工程：各计算项按顺序合并，计算项之间分页；未包含的项点名返回。 */
 export async function exportProjectHtml() {
+  const projectName = store.project.name
   const parts = []
   const skipped = []
-  for (const item of store.project.items) {
-    const { result, reason } = await freshResultOf(item.id)
+  for (const item of store.project.items.map(toRawItem)) {
+    const { result, reason } = await freshResultOf(item)
     if (reason) { skipped.push(`${item.name}（${reason}）`); continue }
     if (!result?.ok) { skipped.push(`${item.name}（计算失败）`); continue }
     parts.push(`<h1>${escHtml(item.name)}</h1>\n${result.html}`)
@@ -693,9 +772,8 @@ export async function exportProjectHtml() {
       ? `没有可导出的计算结果：${skipped.join('；')}`
       : '没有可导出的计算结果，先完成计算')
   }
-  const page = await htmlOf(parts.join('\n<div class="page-break"></div>\n'),
-    store.project.name)
-  downloadFile(`${store.project.name || '工程'}.html`, page, 'text/html')
+  const page = await htmlOf(parts.join('\n<div class="page-break"></div>\n'), projectName, projectName)
+  downloadFile(`${projectName || '工程'}.html`, page, 'text/html')
   return { skipped }
 }
 
@@ -703,16 +781,18 @@ export async function exportProjectHtml() {
 export async function exportItemMd(itemId) {
   const item = store.project.items.find(i => i.id === itemId)
   if (!item) return
-  const { md } = await api.exportMd(item.template_id, item.params, item.name)
-  downloadFile(`${item.name}.md`, md, 'text/markdown')
+  const { template_id, params, name, template_hash } = toRawItem(item)
+  const { md } = await api.exportMd(template_id, params, name, template_hash)
+  downloadFile(`${name}.md`, md, 'text/markdown')
 }
 
 export async function exportProjectMd() {
+  const projectName = store.project.name
   const parts = []
   const skipped = []
-  for (const item of store.project.items) {
+  for (const item of store.project.items.map(toRawItem)) {
     try {
-      const { md } = await api.exportMd(item.template_id, item.params, item.name)
+      const { md } = await api.exportMd(item.template_id, item.params, item.name, item.template_hash)
       parts.push(md)                       // 每项首行已有 # 计算书标题
     } catch { skipped.push(item.name) }    // 算不出来的项点名，不静默丢
   }
@@ -721,7 +801,6 @@ export async function exportProjectMd() {
       ? `没有可导出的计算结果：${skipped.join('、')} 计算失败`
       : '没有可导出的计算结果，先完成计算')
   }
-  downloadFile(`${store.project.name || '工程'}.md`,
-    parts.join('\n\n<!-- pagebreak -->\n\n'), 'text/markdown')
+  downloadFile(`${projectName || '工程'}.md`, parts.join('\n\n<!-- pagebreak -->\n\n'), 'text/markdown')
   return { skipped }
 }

@@ -43,7 +43,10 @@ export const api = {
   listTemplates: () => req('GET', '/api/templates', undefined, editorHeaders()),
   refreshTemplates: revision => req('POST', '/api/templates/refresh', undefined, editorHeaders(revision)),
   schema: (tid) => req('GET', `/api/templates/${encodeURIComponent(tid)}/schema`),
-  run: (template_id, params, name = '') => req('POST', '/api/run', { template_id, params, name }, editorHeaders()),
+  validateTable: (tid, template_hash, field, value) => req('POST',
+    `/api/templates/${encodeURIComponent(tid)}/validate-table`, { template_hash, field, value }),
+  run: (template_id, params, name = '', template_hash) =>
+    req('POST', '/api/run', { template_id, params, name, template_hash }, editorHeaders()),
   runBatch: (template_id, items) => req('POST', '/api/run-batch', { template_id, items }, editorHeaders()),
   getProject: () => req('GET', '/api/project?include_results=true', undefined, editorHeaders()),
   putProject: (doc, revision, replaceProject = false) => req('PUT',
@@ -55,6 +58,6 @@ export const api = {
   hashCheck: () => req('GET', '/api/hash-check'),
   exportHtml: (html, title, meta, inline_assets = false) =>
     req('POST', '/api/export/html', { html, title, meta, inline_assets }),
-  exportMd: (template_id, params, name = '') =>
-    req('POST', '/api/export/md', { template_id, params, name }, editorHeaders()),
+  exportMd: (template_id, params, name = '', template_hash) =>
+    req('POST', '/api/export/md', { template_id, params, name, template_hash }, editorHeaders()),
 }

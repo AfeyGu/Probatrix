@@ -103,7 +103,7 @@ def load_project(path: str | Path) -> Project:
         items.append(CalcItem(
             name=str(it.get("name", "")),
             template_id=it["template_id"],
-            template_hash=it.get("template_hash", ""),
+            template_hash=it.get("template_hash") or "",
             params=params,
             id=it.get("id") or uuid.uuid4().hex[:12],
             deps=it.get("deps", {}),

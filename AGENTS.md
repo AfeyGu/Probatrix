@@ -67,7 +67,7 @@ Windows 桌面入口（src-tauri/）
                  all_ok 三态：无验算项 None（不适用）/ 全满足 True / 否则 False；
                  metric(name, 值)：批量表格附加指标列（不进正文，随 RunResult.metrics 到前端动态成列）
   → server.py    FastAPI：/api/templates、/api/run(-batch)（响应含 html；md 是按需导出物，
-                 走 /api/export/md 重算一次）、/api/project（顶层带 server_id，前端把
+                 走 /api/export/md 重算一次）、表格 schema 与单表校验、/api/project（顶层带 server_id，前端把
                  保存句柄绑定到它，服务重启即失效）、/api/hash-check（单请求内按文件
                  去重）、/api/export/html、/api/doc.css；
                  桌面形态另有 /api/agent（见上方「桌面 Agent 协作」）；
@@ -80,7 +80,8 @@ Windows 桌面入口（src-tauri/）
                  未包含项点名提示），Markdown 走 api.exportMd 服务端现算；
                  界面主题/离线偏好存 localStorage
   → project.py   .pbproj 纯 JSON：items[{id,name,template_id,template_hash,params,deps}] + views；
-                 写入口按模板 schema 规范化参数（类型统一、剔派生与死键；校验失败保留原样）
+                 表格是 params 内的有序行对象数组；表格待复核时保留原值，确认后更新模板 hash；
+                 其余写入口按模板 schema 规范化参数（类型统一、剔派生与死键；校验失败保留原样）
   → docstyle.py  计算书文档排版 CSS（.cb-doc）唯一定义处：预览经 /api/doc.css 加载，
                  导出模板注入 @@DOCSTYLE@@——保证所见即所得，不要在别处复制这份样式
 ```
@@ -101,7 +102,8 @@ Windows 桌面入口（src-tauri/）
 - **契约是产品核心**：模板作者只 import `Probatrix / Field / template` 三个名字（`src/probatrix/__init__.py`）。参数声明的 `label/unit/choices/group/batch_hidden/row/show_if/derived` 同时驱动前端表单、批量表格列、.pbproj 三处——改契约要三处一起考虑（batch_hidden：批量表格默认隐藏列，可在「列显隐」勾回；row：声明相邻且同标记的参数在单件表单并排一行；show_if：条件显隐小表达式，不满足时表单隐藏但值保留，批量侧降级为默认隐藏列——它只是界面提示，开关想改变计算需模板计算里自己分支；derived：只读派生值，引擎执行前按声明顺序逐项求值并立即写回参数实例（后面的派生可引用前面的；frozen 模型直写保同源），界面显示与模板 `p.该参数` 同源，不进 .pbproj、不进统一设置与 Excel 粘贴、批量默认隐藏列）。
 - **编辑权是唯一入口**：桌面形态同一时刻只有一个编辑者（`agent.py` 的 `AgentSession`）。人的写操作要桌面窗口的控制器凭据 + 当前 `revision`；Agent 要一次人工放行的 token。放行时草稿与授权在同一把锁里原子提交（只改内存工程，不碰 `.pbproj`）；Agent 持权期间人的写操作与写入口一律 409，界面只读。Agent 端点只给一句话错误摘要，traceback 只留给人。细节见 `docs/架构全景.md` §6。
 - **模板内部统一 SI 基本单位**，`Field(unit=...)` 只管展示换算；不做自动单位引擎。
-- **统一设置是批量赋值操作**：每行 params 始终存完整值，无隐藏状态。
+- **表格参数**用 `Field(table=True)` 声明有序的 `list[行模型]`。行模型固定列并用 `extra="forbid"` 校验旧列。单项内嵌、批量摘要格与统一设置共用 `TableEditor`。草稿应用时校验单张表，计算时校验完整参数。 [表格声明](docs/manual/04-参数输入界面.md#8-录入工况或土层表格)
+- **统一设置是批量赋值操作**。每行 `params` 存完整值，应用整表时为每个计算项复制行数据。
 - **hash 只覆盖模板主文件**，`deps` 字段为依赖模块（如 Hsteel.py）预留。
 - **离线导出只内联 woff2**：woff/ttf 加上会到 1.73 MB，不划算；vendor 目录只备 css+2js+20 个 woff2。
 - **导出页模板用 `@@MARKER@@` 占位 + `str.replace`**，不能用 `str.format`（CSS 花括号冲突）。

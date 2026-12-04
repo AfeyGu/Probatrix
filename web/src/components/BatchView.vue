@@ -1,10 +1,12 @@
 <script setup>
 /** 批量视图：一行一个构件；列显隐、统一设置、Excel 粘贴、行内比值/结论。 */
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import TableEditor from './TableEditor.vue'
+import { tableSummary } from '../tableInput'
 import { store, itemsOf, visibleParams, hiddenCols, toggleCol, changeItem,
          runAll, addItem, copyItem, deleteItem, moveItem, applyToAll,
-         exportItemHtml, exportItemMd, projectReadOnly, paramText } from '../store'
+         exportItemHtml, exportItemMd, projectReadOnly, paramText, applyTable } from '../store'
 
 const templateId = computed(() => store.currentTemplateId)
 const items = computed(() => itemsOf(templateId.value))
@@ -18,17 +20,50 @@ const summary = computed(() => {
   return { total: items.value.length, done: rs.length, bad }
 })
 
+const tableDialog = ref(null)
+const tableTarget = ref(null)
+
+async function openTable(row, field) {
+  tableTarget.value = { row, field, hash: store.schema.hash }
+  await nextTick()
+  tableDialog.value.showModal()
+}
+
+function closeTable() {
+  tableDialog.value.close()
+}
+
+function closeTableOnEscape(event) {
+  if (store.tableDrafts.size) event.preventDefault()
+}
+
+function applyRowTable(value) {
+  const { row, field, hash } = tableTarget.value
+  if (applyTable(row, field.name, value, hash)) closeTable()
+  else ElMessage.error('工程或模板已变更，请重新编辑表格')
+}
+
+function tableIssues(row, field) {
+  return (store.results[row.id]?.parameter_errors ?? [])
+    .filter(error => error.path[0] === field.name)
+    .map(error => ({ path: error.path.slice(1), message: error.message }))
+}
+
 // ---- 统一设置（scratch 表单 → 应用到全部）----
 const uniVisible = ref(false)
 const uni = ref({})
 const mixedNames = ref([])        // 各行取值不一致的参数名
+const uniTables = ref({})
+const uniField = ref(null)
+const tableParams = computed(() => (store.schema?.params ?? []).filter(p => p.type === 'table'))
+const hasTableReplacement = computed(() => !!Object.keys(uniTables.value).length)
+
 function openUni() {
   const items = itemsOf(templateId.value)
   if (!items.length) { ElMessage.info('先加一行再统一设置'); return }
   const val = {}
   const mixed = []
-  for (const p of store.schema?.params || []) {
-    if (p.derived) continue                // 派生只读值：由模板决定，不参与统一设置
+  for (const p of usableParams.value) {
     const first = items[0].params[p.name]
     const same = items.every(i => i.params[p.name] === first)
     // 取值不一致时预置空：number 用 null，其余用 ''，应用时跳过
@@ -37,16 +72,27 @@ function openUni() {
   }
   uni.value = val
   mixedNames.value = mixed
+  uniTables.value = {}
+  uniField.value = null
   uniVisible.value = true
 }
+
+function stageTable(value) {
+  uniTables.value[uniField.value.name] = value
+  uniField.value = null
+}
+
 function isMixed(p) { return mixedNames.value.includes(p.name) }
 function applyUni() {
   if (readOnly.value) return
+  if (hasTableReplacement.value && items.value.some(item => store.tableReviews.has(item.id))) {
+    ElMessage.warning('请先在单项视图复核模板改动，再替换这些计算项的表格')
+    return
+  }
   // 只统一「本来就一致」的字段和「用户填/选了值」的字段；
   // 混合且留空的字段保持各行原值（避免用第一行的值悄悄覆盖其他行）
-  const patch = {}
-  for (const p of store.schema?.params || []) {
-    if (p.derived) continue                // 派生只读值：不写回参数
+  const patch = { ...uniTables.value }
+  for (const p of usableParams.value) {
     const v = uni.value[p.name]
     if (isMixed(p) && (v === '' || v == null)) continue
     patch[p.name] = v
@@ -61,9 +107,10 @@ const colVisible = ref(false)
 
 // 统一设置只列能填/能选的参数（派生只读值由模板决定，不在此列）
 const usableParams = computed(
-  () => (store.schema?.params || []).filter(p => !p.derived))
+  () => (store.schema?.params ?? []).filter(p => !p.derived && p.type !== 'table'))
 
 function cellType(p) {
+  if (p.type === 'table') return 'table'
   if (p.derived) return 'derived'          // 派生只读列：只显示，不可编辑
   if (p.choices) return 'select'
   if (p.type === 'float' || p.type === 'int') return 'number'
@@ -118,14 +165,19 @@ function onPaste(e) {
   const start = pasteOrigin(e)
   if (!start) return          // 焦点不在参数格（名称框/操作列/表格外）：放行原生粘贴
   // 只剪行尾换行：Excel 复制时行首空单元格要留住（那格占位，不把整行左移一格）
-  const lines = text.replace(/\r?\n$/, '').split(/\r?\n/).filter(l => l)
-  if (!lines.length) return
+  const rows = text.replace(/\r?\n$/, '').split(/\r?\n/).filter(Boolean).map(line => line.split('\t'))
+  if (!rows.length) return
   e.preventDefault()
+  if (rows.some(cells => cells.some((value, offset) => value.trim()
+      && cols.value[start.col + offset]?.type === 'table'))) {
+    ElMessage.warning('请打开对应的表格参数，再粘贴表格数据')
+    return
+  }
   const fields = cols.value.map(p => {
     const type = cellType(p)
     return {
       name: p.name,
-      derived: p.derived === true,
+      readOnly: p.derived || type === 'table',
       coerce: type === 'number'
         ? v => { const n = Number(v); return Number.isNaN(n) ? v : n }
         : type === 'switch' ? coerceBool : v => v.trim(),
@@ -134,13 +186,12 @@ function onPaste(e) {
   const write = (item, cells) => {
     cells.forEach((cell, j) => {
       const f = fields[start.col + j]
-      if (!f || f.derived || cell === '') return    // 空单元格只占位，保留原值
+      if (!f || f.readOnly || cell === '') return    // 空单元格只占位，保留原值
       item.params[f.name] = f.coerce(cell)
     })
   }
   let appended = 0
-  lines.forEach((line, i) => {
-    const cells = line.split('\t')
+  rows.forEach((cells, i) => {
     const item = items.value[start.row + i]
     if (!item) {
       addItem(templateId.value).then(created => {
@@ -154,7 +205,7 @@ function onPaste(e) {
     write(item, cells)
     changeItem(item.id)
   })
-  ElMessage.success(`粘贴 ${lines.length} 行${appended ? `（新增 ${appended} 行）` : ''}，开始重算`)
+  ElMessage.success(`粘贴 ${rows.length} 行${appended ? `（新增 ${appended} 行）` : ''}，开始重算`)
 }
 
 function ratioText(r) {
@@ -249,7 +300,12 @@ async function onExportRowMd(row) {
           {{ p.label || p.name }}<span v-if="p.unit" class="unit">{{ p.unit }}</span>
         </template>
         <template #default="{ row }">
-          <span v-if="cellType(p) === 'derived'" class="derived-cell">
+          <el-button v-if="p.type === 'table'" size="small" text
+                     :aria-label="`${row.name} · ${p.label || p.name} · ${tableSummary(p, row.params[p.name])}`"
+                     @click="openTable(row, p)">
+            {{ tableSummary(p, row.params[p.name]) }}
+          </el-button>
+          <span v-else-if="cellType(p) === 'derived'" class="derived-cell">
             <span class="derived-val">{{ derivedText(row, p) }}</span>
             <span class="derived-tag"
                   :class="{ warn: derivedFailed(row, p) }"
@@ -284,7 +340,11 @@ async function onExportRowMd(row) {
 
       <el-table-column label="结论" width="90">
         <template #default="{ row }">
-          <el-tag v-if="store.results[row.id]?.ok" size="small"
+          <el-tag v-if="store.tableReviews.has(row.id)" size="small" type="warning">待复核</el-tag>
+          <el-tag v-else-if="tableParams.length && !store.results[row.id]" size="small" type="info">
+            {{ store.runningIds.has(row.id) ? '计算中' : '待重算' }}
+          </el-tag>
+          <el-tag v-else-if="store.results[row.id]?.ok" size="small"
                   :type="store.results[row.id].all_ok === false ? 'danger'
                     : store.results[row.id].all_ok === true ? 'success' : 'info'">
             {{ store.results[row.id].all_ok === false ? '不满足'
@@ -322,31 +382,67 @@ async function onExportRowMd(row) {
       </el-table-column>
     </el-table>
 
-    <el-dialog v-model="uniVisible" title="统一设置（应用到全部行）" width="480">
-      <div v-if="mixedNames.length" class="uni-hint">
-        标 <span class="mixed-mark">＊</span> 的参数各行取值不同：留空则保持各行原值，填入/选择后应用即统一该列。
-      </div>
-      <div v-for="p in usableParams" :key="p.name" class="field">
-        <div class="field-label">
-          {{ p.label || p.name }}<span v-if="isMixed(p)" class="mixed-mark">＊</span><span v-if="p.unit" class="unit">（{{ p.unit }}）</span>
+    <Teleport to="body">
+      <dialog ref="tableDialog" class="table-dialog" aria-labelledby="batch-table-heading"
+              @close="tableTarget = null" @cancel="closeTableOnEscape">
+        <template v-if="tableTarget">
+          <h1 id="batch-table-heading">{{ tableTarget.row.name }} · {{ tableTarget.field.label || tableTarget.field.name }}</h1>
+          <TableEditor :field="tableTarget.field" :value="tableTarget.row.params[tableTarget.field.name]"
+                       :template-id="tableTarget.row.template_id" :template-hash="tableTarget.hash"
+                       :readonly="readOnly" :issues="tableIssues(tableTarget.row, tableTarget.field)"
+                       @apply="applyRowTable" @cancel="closeTable" />
+          <div class="table-dialog-footer">
+            <el-button autofocus :disabled="!!store.tableDrafts.size" @click="closeTable">关闭</el-button>
+          </div>
+        </template>
+      </dialog>
+    </Teleport>
+
+    <el-dialog v-model="uniVisible" :title="uniField ? `统一设置 · ${uniField.label || uniField.name}` : '统一设置（应用到全部行）'"
+               :width="uniField ? 'min(880px, calc(100% - 32px))' : '480px'" :close-on-click-modal="false"
+               :close-on-press-escape="!store.tableDrafts.size" :show-close="!store.tableDrafts.size">
+      <template v-if="uniField">
+        <TableEditor :key="uniField.name" :field="uniField" :value="uniTables[uniField.name]"
+                     :template-id="templateId" :template-hash="store.schema.hash" :readonly="readOnly"
+                     @apply="stageTable" @cancel="uniField = null" />
+        <div class="table-dialog-footer">
+          <el-button :disabled="!!store.tableDrafts.size" @click="uniField = null">返回统一设置</el-button>
         </div>
-        <el-select v-if="cellType(p) === 'select'" v-model="uni[p.name]">
-          <el-option v-if="isMixed(p)" value="" label="（各行不同，保持不变）" />
-          <el-option v-for="c in p.choices" :key="c" :value="c" :label="c" />
-        </el-select>
-        <el-input-number v-else-if="cellType(p) === 'number'" v-model="uni[p.name]"
-                         :controls="false" class="num"
-                         :placeholder="isMixed(p) ? '各行不同，留空保持原值' : ''" />
-        <el-select v-else-if="cellType(p) === 'switch' && isMixed(p)" v-model="uni[p.name]">
-          <el-option value="" label="（各行不同，保持不变）" />
-          <el-option :value="true" label="开" />
-          <el-option :value="false" label="关" />
-        </el-select>
-        <el-switch v-else-if="cellType(p) === 'switch'" v-model="uni[p.name]" />
-        <el-input v-else v-model="uni[p.name]"
-                  :placeholder="isMixed(p) ? '各行不同，留空保持原值' : ''" />
-      </div>
-      <template #footer>
+      </template>
+      <template v-else>
+        <div v-if="mixedNames.length" class="uni-hint">
+          标 <span class="mixed-mark">＊</span> 的参数各行取值不同：留空则保持各行原值，填入/选择后应用即统一该列。
+        </div>
+        <div v-for="p in usableParams" :key="p.name" class="field">
+          <div class="field-label">
+            {{ p.label || p.name }}<span v-if="isMixed(p)" class="mixed-mark">＊</span><span v-if="p.unit" class="unit">（{{ p.unit }}）</span>
+          </div>
+          <el-select v-if="cellType(p) === 'select'" v-model="uni[p.name]">
+            <el-option v-if="isMixed(p)" value="" label="（各行不同，保持不变）" />
+            <el-option v-for="c in p.choices" :key="c" :value="c" :label="c" />
+          </el-select>
+          <el-input-number v-else-if="cellType(p) === 'number'" v-model="uni[p.name]"
+                           :controls="false" class="num"
+                           :placeholder="isMixed(p) ? '各行不同，留空保持原值' : ''" />
+          <el-select v-else-if="cellType(p) === 'switch' && isMixed(p)" v-model="uni[p.name]">
+            <el-option value="" label="（各行不同，保持不变）" />
+            <el-option :value="true" label="开" />
+            <el-option :value="false" label="关" />
+          </el-select>
+          <el-switch v-else-if="cellType(p) === 'switch'" v-model="uni[p.name]" />
+          <el-input v-else v-model="uni[p.name]"
+                    :placeholder="isMixed(p) ? '各行不同，留空保持原值' : ''" />
+        </div>
+        <div v-for="p in tableParams" :key="p.name" class="field">
+          <div class="field-label">{{ p.label || p.name }}</div>
+          <el-button size="small" :disabled="readOnly" @click="uniField = p">
+            {{ Object.hasOwn(uniTables, p.name) ? `已设 ${tableSummary(p, uniTables[p.name])}` : '设置整表' }}
+          </el-button>
+          <el-button v-if="Object.hasOwn(uniTables, p.name)" size="small" text @click="delete uniTables[p.name]">取消替换</el-button>
+        </div>
+        <p v-if="hasTableReplacement" class="uni-hint" role="status">将替换 {{ items.length }} 个计算项的所选表格。</p>
+      </template>
+      <template v-if="!uniField" #footer>
         <el-button @click="uniVisible = false">取消</el-button>
         <el-button type="primary" :disabled="readOnly" @click="applyUni">应用到全部</el-button>
       </template>
@@ -355,6 +451,17 @@ async function onExportRowMd(row) {
 </template>
 
 <style scoped>
+.table-dialog {
+  width: min(880px, calc(100% - 32px)); max-height: calc(100% - 32px);
+  box-sizing: border-box; padding: 24px; overflow: auto; overscroll-behavior: contain;
+  color: var(--cb-text); background: var(--cb-l2-bg);
+  backdrop-filter: blur(var(--cb-l2-blur)) saturate(var(--cb-l2-sat));
+  border: 1px solid var(--cb-glass-hi); border-radius: var(--cb-r-card); corner-shape: squircle;
+  box-shadow: inset 0 1px var(--cb-glass-hi), inset 0 -1px var(--cb-glass-lo), var(--cb-sh-near), var(--cb-sh-far);
+}
+.table-dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: var(--cb-border-strong); }
+.table-dialog h1 { margin: 0 0 12px; font: 600 16px var(--cb-font-display); }
+.table-dialog-footer { display: flex; justify-content: flex-end; margin-top: 12px; }
 .batch {
   height: 100%; display: flex; flex-direction: column;
   padding: 12px 14px;

@@ -46,11 +46,12 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel as APIModel
+from pydantic import ValidationError
 
 from .agent import AgentSession, EditApplication, EditDecision, EditRequest, ItemBatch, ItemEdit, agent_params
 from .docstyle import DOC_CSS
 from .engine import RunResult, run_template
-from .fields import param_meta
+from .fields import input_errors, param_meta
 from .loader import TemplateEntry, TemplateLoader, file_hash
 from .project import CalcItem, Project, load_project, new_project, save_project
 
@@ -132,6 +133,13 @@ class RunReq(APIModel):
     params: dict[str, Any] = {}
     name: str = ""
     strict: bool = False
+    template_hash: str | None = None
+
+
+class TableValidationReq(APIModel):
+    field: str
+    value: list[dict[str, Any]]
+    template_hash: str
 
 
 class BatchReq(APIModel):
@@ -186,6 +194,17 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
     def _show_diagnostics(request: Request) -> bool:
         return agent_session is None or agent_session.is_controller(request)
 
+    def _retired_tables(entry: TemplateEntry, params: dict[str, Any]) -> list[str]:
+        fields = entry.meta.params_model.model_fields
+        return [key for key, value in params.items()
+                if (key not in fields or key in entry.meta.derived)
+                and isinstance(value, list) and all(isinstance(row, dict) for row in value)]
+
+    def _table_review_needed(entry: TemplateEntry, stored_hash: str | None, params: dict[str, Any]) -> bool:
+        # 独立试算省略 hash。工程里的空字符串表示没有可确认的旧模板版本。
+        return (stored_hash is not None and stored_hash != entry.hash
+                and bool(entry.meta.tables or _retired_tables(entry, params)))
+
     # ---- 模板 --------------------------------------------------------
     @app.get("/api/templates")
     def list_templates(request: Request) -> dict[str, Any]:
@@ -234,18 +253,41 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
             "hash": entry.hash,
             "requires": entry.meta.requires,
             "missing_deps": entry.meta.missing_deps,
-            "params": param_meta(entry.meta.params_model),
+            "params": param_meta(entry.meta.params_model, entry.meta.tables),
         }
+
+    @app.post("/api/templates/{template_id}/validate-table")
+    def validate_table(template_id: str, req: TableValidationReq) -> dict[str, Any]:
+        entry = ctx.ensure_template(template_id)
+        if req.template_hash != entry.hash:
+            raise HTTPException(409, "模板已刷新，请重新打开表格")
+        table = entry.meta.tables.get(req.field)
+        if table is None:
+            raise HTTPException(422, "该参数不是表格")
+        try:
+            rows = table.adapter.validate_python(req.value)
+            value = table.adapter.dump_python(rows, mode="json")
+            json.dumps(value, allow_nan=False)
+        except ValidationError as error:
+            return {"errors": input_errors(error)}
+        except Exception as error:
+            logging.getLogger(__name__).warning("表格参数校验失败：%s", type(error).__name__)
+            return {"errors": [{"path": [], "message": "请检查表格内容和数值范围"}]}
+        return {"value": value, "errors": []}
+
+    def _run(req: RunReq, entry: TemplateEntry, strict: bool = False, *, label: str = "") -> RunResult:
+        if _table_review_needed(entry, req.template_hash, req.params):
+            return RunResult(error_title="表格参数待复核", error="请用当前模板核对表头、单位和工程中的原始参数。")
+        params = req.params
+        if strict or req.strict:
+            params = agent_params(entry.meta, params, req.name or label or req.template_id)
+        return run_template(entry.meta, params, name=req.name)
 
     # ---- 计算 --------------------------------------------------------
     @app.post("/api/run")
     def run(req: RunReq, request: Request) -> dict[str, Any]:
         entry = ctx.ensure_template(req.template_id)
-        params = req.params
-        if req.strict:
-            params = agent_params(entry.meta, params, req.name or req.template_id)
-        result = run_template(entry.meta, params, name=req.name)
-        return _result_json(result, diagnostics=_show_diagnostics(request))
+        return _result_json(_run(req, entry), diagnostics=_show_diagnostics(request))
 
     @app.post("/api/run-batch")
     def run_batch(req: BatchReq, request: Request) -> dict[str, Any]:
@@ -271,10 +313,7 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
                     "结果按名称返回会无法区分，请为每一项起唯一名称",
                 )
             seen_ids.add(item_id)
-            params = item.params
-            if req.strict or item.strict:
-                params = agent_params(entry.meta, params, item.name or f"第 {i + 1} 项")
-            result = run_template(entry.meta, params, name=item.name)
+            result = _run(item, entry, req.strict, label=f"第 {i + 1} 项")
             results.append({"id": item_id, **_result_json(result, diagnostics=diagnostics)})
         return {"results": results}
 
@@ -293,7 +332,7 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
                     "id": it.id, "name": it.name,
                     "template_id": it.template_id,
                     "template_hash": it.template_hash,
-                    "params": _drop_derived(it.template_id, it.params),
+                    "params": _drop_derived(it.template_id, it.params, it.template_hash),
                     "deps": it.deps,
                 }
                 for it in ctx.project.items
@@ -307,18 +346,15 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
                                   for item_id, result in agent_session.results.items()}
         return doc
 
-    def _drop_derived(template_id: str, params: dict[str, Any]) -> dict[str, Any]:
-        """工程对外只给「使用者填的参数」：派生只读值当场按当前选择重算，不落盘。
-
-        旧工程里可能存着换表前算死的派生值（如旧保护层 30、当前应取 20）。
-        读工程与回写工程都过这一道，存着的旧值自然被清掉，界面也不会拿它当真。
-        """
+    def _drop_derived(template_id: str, params: dict[str, Any], stored_hash: str) -> dict[str, Any]:
+        """剔除只读结果，保留旧模板中曾由用户录入的表格供复核。"""
         entry = ctx.loader.entries.get(template_id)
         if entry is None or not entry.meta.derived:
             return params
-        return {k: v for k, v in params.items() if k not in entry.meta.derived}
+        retired = _retired_tables(entry, params) if stored_hash != entry.hash else []
+        return {k: v for k, v in params.items() if k not in entry.meta.derived or k in retired}
 
-    def _normalize_params(template_id: str, params: Any) -> dict[str, Any] | None:
+    def _normalize_params(template_id: str, params: Any, stored_hash: str) -> dict[str, Any] | None:
         """工程参数按模板 schema 规范化：类型统一（"FALSE"→false、"10"→10）、
         补齐默认值、剔除派生与未知键（模板删参后不留在工程里的死键）。
 
@@ -326,7 +362,7 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
         原始值（该项计算时照常报错点名，人可改）。模板未加载的项同样跳过。
         """
         entry = ctx.loader.entries.get(template_id)
-        if entry is None or not isinstance(params, dict):
+        if entry is None or not isinstance(params, dict) or _table_review_needed(entry, stored_hash, params):
             return None
         try:
             model = entry.meta.make_params(params)
@@ -342,13 +378,14 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
                 raise HTTPException(
                     400, f"计算项 {it.get('name') or it.get('template_id') or '?'} 的参数必须是对象")
             template_id = it.get("template_id", "")
-            normalized = _normalize_params(template_id, raw)
+            stored_hash = it.get("template_hash") or ""
+            normalized = _normalize_params(template_id, raw, stored_hash)
             params = (normalized if normalized is not None
-                      else _drop_derived(template_id, raw))
+                      else _drop_derived(template_id, raw, stored_hash))
             item = CalcItem(
                 name=it.get("name", ""),
                 template_id=template_id,
-                template_hash=it.get("template_hash", ""),
+                template_hash=stored_hash,
                 params=params,
                 deps=it.get("deps", {}),
             )
@@ -412,9 +449,9 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
             except (ValueError, OSError) as error:
                 raise HTTPException(400, f"载入工程失败：{error}") from error
             for item in project.items:
-                normalized = _normalize_params(item.template_id, item.params)
+                normalized = _normalize_params(item.template_id, item.params, item.template_hash)
                 item.params = (normalized if normalized is not None
-                               else _drop_derived(item.template_id, item.params))
+                               else _drop_derived(item.template_id, item.params, item.template_hash))
             _set_project(project, new_identity=True)
             return _doc()
 
@@ -507,7 +544,9 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
                     raise HTTPException(409, "工程内有重复 ID，无法确定要修改的计算项")
                 original = matches[0]
                 entry = ctx.ensure_template(original.template_id)
-                previous = _drop_derived(original.template_id, original.params)
+                if _table_review_needed(entry, original.template_hash, original.params):
+                    raise HTTPException(409, "请先在界面复核模板改动和表格参数")
+                previous = _drop_derived(original.template_id, original.params, original.template_hash)
             name = original.name if req.name is None else req.name
             params = agent_params(entry.meta, req.params, name, previous=previous)
             changed = replace(original, name=name, params=params, template_hash=entry.hash)
@@ -548,6 +587,8 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
                 "stored": it.template_hash, "current": current,
                 "stale": current is not None and current != it.template_hash,
                 "missing": entry is None,
+                "table_review": bool(entry and _table_review_needed(entry, it.template_hash, it.params)),
+                "retired_tables": _retired_tables(entry, it.params) if entry else [],
             })
         return {"items": rows}
 
@@ -574,7 +615,7 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
         """导出 Markdown：按需重算一次并渲染（/api/run 的响应不带 md，见
         RunResult.md 的惰性说明——预览高频路径不背双份图文导出物）。"""
         entry = ctx.ensure_template(req.template_id)
-        result = run_template(entry.meta, req.params, name=req.name)
+        result = _run(req, entry)
         if not result.ok:
             raise HTTPException(422, f"{req.name or req.template_id}：{result.error_title}")
         return {"md": result.md}
@@ -683,6 +724,7 @@ def _result_json(r: RunResult, *, diagnostics: bool = True) -> dict[str, Any]:
         "derived_errors": derived_errors,
         "max_ratio": r.max_ratio, "all_ok": r.all_ok,
         "error_title": r.error_title, "error": r.error if diagnostics else _trial_error(r),
+        **({"parameter_errors": r.parameter_errors} if r.parameter_errors else {}),
     }
 
 

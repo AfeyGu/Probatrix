@@ -13,6 +13,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from .fields import input_errors
+
 from .template import TemplateMeta
 
 __all__ = ["RunResult", "run_template", "RunError"]
@@ -32,6 +34,7 @@ class RunResult:
     all_ok: bool | None = None
     error_title: str = ""                       # 简短错误标题，如「参数校验失败」
     error: str = ""                             # 原样 traceback / 校验详情
+    parameter_errors: list[dict[str, Any]] = field(default_factory=list)
     _book: Any = field(default=None, repr=False)    # 成功时挂住 Probatrix，md 惰性生成
     _md: str | None = field(default=None, repr=False)
 
@@ -94,6 +97,7 @@ def run_template(meta: TemplateMeta, params_data: dict[str, Any],
         return RunResult(
             error_title="参数校验失败",
             error=f"{e.title}\n{e}",
+            parameter_errors=input_errors(e) if meta.tables else [],
         )
     except Exception:
         # 自定义校验器可能抛任意异常（如查表 KeyError）：run_template 的契约
