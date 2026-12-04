@@ -35,6 +35,9 @@ EXCLUDED_DIR_NAMES = {"__pycache__"}
 #: 打包 examples/ 时排除的编译产物扩展名
 EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
 
+#: `--force` 跳过 preflight 的前置检查（仅供本地试构建）
+_force = False
+
 
 def version() -> str:
     with open(ROOT / "pyproject.toml", "rb") as f:
@@ -184,10 +187,68 @@ Probatrix.exe。移动时请保留整个目录。Python {PY_VERSION}、计算界
 """, encoding="utf-8")
 
 
+def preflight(tag: str) -> None:
+    """构建前置检查：挡住「同名不同内容」与「包里缺东西」两类事故。
+
+    两类事故都真实发生过，且发生时没有任何提示：
+
+    1. a16 被打过两次包（12-02 无表格支持、12-04 有表格支持），`release/`
+       被 gitignore，脚本每次构建都是干净的，不知道这个版本号已发布过，
+       最终靠人工加 commit 后缀区分——两份都叫 a16，谁新谁旧全靠记忆。
+    2. a16-7d9dcc4 打包时 `examples/gzp.py` 还没提交，包里就没带上该模板，
+       但这个包的前端是新的，于是「模板列表里找不到管桩」极难归因。
+
+    因此要求：目标版本号未被占用（否则请升版），且工作区干净（否则包里
+    会掺入未提交/半提交的内容）。跳过检查用 --force，仅用于本地试构建。
+    """
+    zip_path = RELEASE / f"probatrix-{tag}-windows-x64-portable.zip"
+    if zip_path.exists() and not _force:
+        raise SystemExit(
+            f"版本 {tag} 的便携包已存在：{zip_path.name}\n"
+            f"发布内容变了就升版本号（pyproject.toml），不要覆盖同名旧包——"
+            f"两份内容不同的 {tag} 无法从文件名区分。\n"
+            f"确实要重按同版本试构建，加 --force。"
+        )
+    if _force:
+        return
+    status = _git_status()
+    if status is None:
+        print("!! 警告：无法读取 git 状态（不是仓库或无 git），跳过工作区检查")
+        return
+    if status:
+        lines = "\n".join(status[:20])
+        more = f"\n… 另有 {len(status) - 20} 项" if len(status) > 20 else ""
+        raise SystemExit(
+            f"工作区不干净，包内容会与任何提交都对不上：\n{lines}{more}\n"
+            f"提交后再打包（或加 --force 仅作本地试构建）。"
+        )
+
+
+def _git_status() -> list[str] | None:
+    """`git status --porcelain` 的可变项；非仓库/无 git 返回 None。
+
+    忽略 `?? .sisyph/` 这类已被 .gitignore 覆盖的条目——porcelain 本来就不列
+    它们，这里无需额外过滤。
+    """
+    try:
+        out = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    return [line for line in out.stdout.splitlines() if line.strip()]
+
+
 def main() -> None:
+    global _force
     if sys.platform != "win32":
         raise SystemExit("请在 Windows 上构建便携包。")
     tag = version()
+    _force = "--force" in sys.argv[1:]
+    preflight(tag)
     print(f"==> Probatrix Windows x64 便携版 {tag}（内置 Python {PY_VERSION}）")
     RELEASE.mkdir(exist_ok=True)
     zip_path = RELEASE / f"probatrix-{tag}-windows-x64-portable.zip"

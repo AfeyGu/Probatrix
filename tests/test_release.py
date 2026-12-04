@@ -138,3 +138,57 @@ def test_assemble_refuses_missing_numbered_manual(release) -> None:
     (root / "docs" / "manual" / "01-使用说明.md").unlink()
     with pytest.raises(SystemExit, match="01-使用说明"):
         module.assemble(app, exe, "0.1.0")
+
+
+# ----------------------------------------------------------------------
+# preflight()：挡住「同名不同内容」与「包里缺东西」
+# ----------------------------------------------------------------------
+def _preflight(module, monkeypatch, status):
+    """把 git 状态替换成给定值（None 表示读不到仓库），清掉 force 标记。"""
+    monkeypatch.setattr(module, "_git_status", lambda: status)
+    monkeypatch.setattr(module, "_force", False)
+
+
+def test_preflight_rejects_existing_zip(release, monkeypatch) -> None:
+    """某版本号已打过包就拒绝，避免两份内容不同的同名产物。"""
+    module, root, _app, _exe = release
+    _preflight(module, monkeypatch, status=[])
+    module.RELEASE = root / "release"
+    module.RELEASE.mkdir()
+    (module.RELEASE / "probatrix-0.1.0a16-windows-x64-portable.zip").write_bytes(b"zip")
+    with pytest.raises(SystemExit, match="已存在"):
+        module.preflight("0.1.0a16")
+    # 换一个没用过的版本号就放行
+    module.preflight("0.1.0a17")
+
+
+def test_preflight_rejects_dirty_worktree(release, monkeypatch) -> None:
+    """工作区有未提交改动就拒绝：包内容会与任何提交对不上。"""
+    module, root, _app, _exe = release
+    module.RELEASE = root / "release"
+    module.RELEASE.mkdir()
+    _preflight(module, monkeypatch, status=[" M examples/gzp.py", "?? tests/test_x.py"])
+    with pytest.raises(SystemExit, match="工作区不干净"):
+        module.preflight("0.1.0a17")
+
+
+def test_preflight_allows_clean_worktree_and_missing_git(release, monkeypatch) -> None:
+    """干净的仓库照常打包；读不到 git 时只警告，不挡打包。"""
+    module, root, _app, _exe = release
+    module.RELEASE = root / "release"
+    module.RELEASE.mkdir()
+    _preflight(module, monkeypatch, status=[])
+    module.preflight("0.1.0a17")
+    _preflight(module, monkeypatch, status=None)
+    module.preflight("0.1.0a17")
+
+
+def test_preflight_force_skips_all_checks(release, monkeypatch) -> None:
+    """--force 只用于本地试构建：版本已存在 + 工作区脏也放行。"""
+    module, root, _app, _exe = release
+    module.RELEASE = root / "release"
+    module.RELEASE.mkdir()
+    (module.RELEASE / "probatrix-0.1.0a17-windows-x64-portable.zip").write_bytes(b"zip")
+    _preflight(module, monkeypatch, status=[" M pyproject.toml"])
+    monkeypatch.setattr(module, "_force", True)
+    module.preflight("0.1.0a17")
