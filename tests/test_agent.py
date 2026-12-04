@@ -1,14 +1,15 @@
 """桌面 Agent 编辑权（/api/agent*）与错误文本隔离的路由回归。
 
 只测 ``create_app(desktop=True, agent_session=AgentSession())``：未批准不可写、approve 与最新草稿原子
-提交、人工写入需 controller+当前 rev、批量 shared 与整批不部分落盘、PATCH 结果同步、拒绝/finish/收回/
-换工程后旧凭据失效、执行期收回的时序保护、无 controller 时错误不外泄 traceback 与绝对路径、
+提交、人工写入需 controller+当前 rev、批量 shared 与整批不部分落盘、PATCH 结果同步、DELETE 回收结果、
+拒绝/finish/收回/换工程后旧凭据失效、执行期收回的时序保护、无 controller 时错误不外泄 traceback 与绝对路径、
 strict 试算与自定义 id 规则、浏览器形态无 Agent 端点。
 """
 
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -16,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from probatrix.agent import AgentSession
-from probatrix.project import Project, save_project
+from probatrix.project import Project, load_project, save_project
 from probatrix.server import create_app
 
 #: 夹具 fx：calc（choices + 派生只读 f + 数值范围）、boom（计算期崩溃）、run（manual + 可挂起，
@@ -291,6 +292,89 @@ def test_bulk_and_patch(desk) -> None:
     assert st(client)["revision"] == base + 1                        # 会话没被弄坏
 
 
+def test_agent_delete_removes_item_and_cached_result(desk, tmp_path: Path) -> None:
+    client, session, _ = desk
+    token = hand_over(client, session)
+    assert bulk(client, token, [{"id": "keep-1", "name": "保留"},
+                                {"id": "drop-1", "name": "删除"}]).status_code == 201
+    assert revoke(client, session, st(client)["active"]["id"]).status_code == 200
+    path = tmp_path / "saved.pbproj"
+    save = {"path": str(path)}
+    assert client.post("/api/project/save", json=save,
+                       headers=human(session, st(client)["revision"])).status_code == 200
+    saved = path.read_bytes()
+
+    request_id, token = request_edit(client)
+    url = "/api/agent/items/drop-1"
+    assert client.delete(url, headers=agent(token)).status_code == 403
+    assert approve(client, session, request_id, doc(client)["items"]).status_code == 200
+    before = doc(client)
+    assert set(before["results"]) == {"keep-1", "drop-1"}
+    assert client.delete(url).status_code == 403
+    assert client.delete(url, headers=human(session, before["agent"]["revision"])).status_code == 403
+    assert doc(client) == before
+
+    response = client.delete(url, headers=agent(token))
+    assert response.status_code == 200, response.text
+    revision = before["agent"]["revision"] + 1
+    assert response.json() == {"id": "drop-1", "revision": revision}
+    after = doc(client)
+    assert after["items"] == before["items"][:1]
+    assert after["results"] == {"keep-1": before["results"]["keep-1"]}
+    assert after["agent"] == before["agent"] | {"revision": revision}
+    assert client.delete(url, headers=agent(token)).status_code == 404
+    assert doc(client) == after
+    assert path.read_bytes() == saved
+
+    keep_url = "/api/agent/items/keep-1"
+    assert client.post("/api/agent/finish", headers=agent(token)).status_code == 200
+    assert client.delete(keep_url, headers=agent(token)).status_code == 409
+    returned = revoke(client, session, request_id)
+    assert returned.status_code == 200, returned.text
+    assert returned.json()["items"] == after["items"]
+    assert returned.json()["results"] == after["results"]
+    assert client.delete(keep_url, headers=agent(token)).status_code == 403
+    assert client.post("/api/project/save", json=save,
+                       headers=human(session, returned.json()["agent"]["revision"])).status_code == 200
+    assert [it.id for it in load_project(path).items] == ["keep-1"]
+
+
+def test_agent_delete_rejects_duplicate_item_id(desk) -> None:
+    client, session, _ = desk
+    rows = [item("A", {}, "duplicate"), item("B", {}, "duplicate")]
+    token = hand_over(client, session, rows)
+    before = doc(client)
+    response = client.delete("/api/agent/items/duplicate", headers=agent(token))
+    assert response.status_code == 409
+    assert response.json()["detail"] == "工程内有重复 ID，无法确定要删除的计算项"
+    edited = patch(client, token, "duplicate", {"name": "C"})
+    assert edited.status_code == 409
+    assert edited.json()["detail"] == "工程内有重复 ID，无法确定要修改的计算项"
+    assert doc(client) == before
+
+
+def test_inflight_patch_cannot_modify_item_recreated_after_delete(desk) -> None:
+    client, session, app = desk
+    token = hand_over(client, session, [item("原计算项", {"v": 1}, "same-id", tid=GATE)])
+    gate = app.state.ctx.loader.entries[GATE].meta.func.__globals__["GATE"]
+    entered, release = threading.Event(), threading.Event()
+    gate.append((entered, release))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(patch, client, token, "same-id", {"params": {"v": 2}})
+        try:
+            assert entered.wait(WAIT), "改单项没有进入挂起点"
+            response = client.delete("/api/agent/items/same-id", headers=agent(token))
+            assert response.status_code == 200, response.text
+            created = bulk(client, token, [{"id": "same-id", "name": "重建项"}])
+            assert created.status_code == 201, created.text
+            before = doc(client)
+        finally:
+            release.set()
+        response = pending.result(timeout=WAIT)
+    assert response.status_code == 409, response.text
+    assert doc(client) == before
+
+
 def test_strict_run_and_id_rules(desk) -> None:
     """strict 试算按写入同规拒绝未知/只读/不合规参数且不动工程（非 strict 保持兼容）；
     自定义 id 限 1–64 个 URL 安全字符。"""
@@ -438,3 +522,4 @@ def test_error_text_isolation(desk, tmp_path: Path) -> None:
         assert "Traceback" in plain.post("/api/run", json=boom).json()["error"]
         assert plain.get("/api/agent").json() == {"enabled": False}    # 浏览器形态无 Agent 端点
         assert plain.post("/api/agent/requests", json={}).status_code in (404, 405)
+        assert plain.delete("/api/agent/items/example").status_code in (404, 405)

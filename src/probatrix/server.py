@@ -18,6 +18,7 @@
     POST   /api/agent/finish             标记 Agent 任务已完成
     POST   /api/agent/items              Agent 批量加项并计算
     PATCH  /api/agent/items/{id}         Agent 修改单项并重算
+    DELETE /api/agent/items/{id}         Agent 删除单项和缓存结果
     GET    /api/hash-check               工程内模板 hash 与当前文件比对（失效提示）
     GET    /api/doc.css                  计算书文档排版 CSS（前端预览用）
     POST   /api/export/html              html → 自包含 HTML（KaTeX + 打印样式）
@@ -533,16 +534,20 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
                     "revision": session.revision,
                 }
 
+        def _require_item_index(item_id: str, *, action: str) -> int:
+            matches = [index for index, item in enumerate(ctx.project.items) if item.id == item_id]
+            if not matches:
+                raise HTTPException(404, "计算项不存在")
+            if len(matches) > 1:
+                raise HTTPException(409, f"工程内有重复 ID，无法确定要{action}的计算项")
+            return matches[0]
+
         @app.patch("/api/agent/items/{item_id}")
         def edit_agent_item(item_id: str, req: ItemEdit, request: Request) -> dict[str, Any]:
             with ctx.project_lock:
                 session.require_agent(request)
-                matches = [item for item in ctx.project.items if item.id == item_id]
-                if not matches:
-                    raise HTTPException(404, "计算项不存在")
-                if len(matches) > 1:
-                    raise HTTPException(409, "工程内有重复 ID，无法确定要修改的计算项")
-                original = matches[0]
+                index = _require_item_index(item_id, action="修改")
+                original = ctx.project.items[index]
                 entry = ctx.ensure_template(original.template_id)
                 if _table_review_needed(entry, original.template_hash, original.params):
                     raise HTTPException(409, "请先在界面复核模板改动和表格参数")
@@ -562,6 +567,16 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
                 session.results[item_id] = result
                 session.revision += 1
                 return {"item": _item_summary(changed, result), "revision": session.revision}
+
+        @app.delete("/api/agent/items/{item_id}")
+        def delete_agent_item(item_id: str, request: Request) -> dict[str, Any]:
+            with ctx.project_lock:
+                session.require_agent(request)
+                index = _require_item_index(item_id, action="删除")
+                del ctx.project.items[index]
+                session.results.pop(item_id, None)
+                session.revision += 1
+                return {"id": item_id, "revision": session.revision}
 
     # ---- hash 校验 ----------------------------------------------------
     @app.get("/api/hash-check")

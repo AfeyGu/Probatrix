@@ -43,6 +43,7 @@ Windows 桌面入口（src-tauri/）
      轮询 GET 等 active.id → 写操作带 Authorization: Bearer <token>（不带 revision，提交时复核会话 token）
      POST /api/agent/items 整批加项（shared+各项 params 合成完整参数，锁内复核 id 未被占用；
      任一项失败整批不入库）、PATCH /api/agent/items/{id} 改参重算（锁内复核被改项未被替换）、
+     DELETE /api/agent/items/{id} 按唯一 ID 删除单项与对应缓存结果（锁内完成，revision 加一）、
      POST /api/agent/finish 只标记完成（工程仍只读，等人工收回）
   → 人：申请（POST /api/agent/requests）本身不需要凭据，只是排队等人点头；放行/拒绝与
      工程写操作要控制器凭据，其中人写工程、审批另带当前 revision（不符 409）；
