@@ -250,6 +250,7 @@ function rowsOf(params) {
 <style scoped>
 .single { display: flex; gap: var(--cb-panel-gap); height: 100%; }
 .pane { flex: 1; min-width: 0; overflow: auto; padding: 16px; }
+.form-pane { scrollbar-gutter: stable; }
 .preview-pane { flex: 1.618; } /* 预览 : 设置 = 0.618 : 0.382（黄金比） */
 .pane-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
 .pane-head .item-name { flex: 1 1 96px; }

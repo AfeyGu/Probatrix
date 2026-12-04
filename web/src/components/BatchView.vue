@@ -452,8 +452,10 @@ async function onExportRowMd(row) {
 
 <style scoped>
 .table-dialog {
-  width: min(880px, calc(100% - 32px)); max-height: calc(100% - 32px);
-  box-sizing: border-box; padding: 24px; overflow: auto; overscroll-behavior: contain;
+  --table-dialog-top: 15vh;
+  width: min(880px, calc(100% - 32px)); max-height: calc(100% - var(--table-dialog-top) - 16px);
+  margin-block: var(--table-dialog-top) auto;
+  box-sizing: border-box; padding: 24px; overflow: auto; scrollbar-gutter: stable; overscroll-behavior: contain;
   color: var(--cb-text); background: var(--cb-l2-bg);
   backdrop-filter: blur(var(--cb-l2-blur)) saturate(var(--cb-l2-sat));
   border: 1px solid var(--cb-glass-hi); border-radius: var(--cb-r-card); corner-shape: squircle;

@@ -20,6 +20,7 @@ const original = ref()
 const invalidSource = ref(false)
 const changed = ref(false)
 const validating = ref(false)
+const canApply = computed(() => changed.value || (props.value === undefined && props.field.min_rows === 0))
 const issues = ref([])
 const active = ref([0, 0])
 const editing = ref(false)
@@ -318,6 +319,8 @@ function cancel() {
                   @keydown="onCellKey($event, rowIndex, colIndex)"
                   @dblclick="beginEdit(rowIndex, colIndex)">
                 <template v-if="editing && isActive(rowIndex, colIndex) && !readonly">
+                  <!-- 保留编辑前的文字占位，列宽和行高不受输入控件或草稿影响。 -->
+                  <span class="cell-placeholder">{{ formatCell(cellBeforeEdit, column) }}</span>
                   <select v-if="column.choices || column.type === 'bool'" v-model="row[column.name]"
                           :aria-label="`第 ${rowIndex + 1} 行 ${columnLabel(column)}`"
                           @change="markChanged(); endEdit(rowIndex, colIndex)" @blur="editing = false"
@@ -357,17 +360,25 @@ function cancel() {
     <ul v-if="displayedIssues.length" class="table-error" role="alert">
       <li v-for="(issue, index) in displayedIssues" :key="index">{{ issueText(issue) }}</li>
     </ul>
-    <div v-if="!readonly && (changed || validating || (value === undefined && field.min_rows === 0))" class="table-footer">
-      <el-button size="small" :disabled="validating" @click="cancel">取消修改</el-button>
-      <el-button size="small" plain :loading="validating" :disabled="!!paste || invalidSource" @click="apply">应用</el-button>
+    <div v-if="!readonly" class="table-footer">
+      <span class="table-status" role="status">{{ changed ? '修改待应用' : '' }}</span>
+      <div class="table-actions" :class="{ 'is-visible': canApply || validating }">
+        <el-button size="small" :disabled="validating" @click="cancel">取消修改</el-button>
+        <el-button size="small" plain :loading="validating" :disabled="!!paste || invalidSource" @click="apply">应用</el-button>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
 .table-editor { min-width: 0; font-size: 13px; }
-.table-tools, .table-footer { display: flex; flex-wrap: wrap; gap: 4px; margin-block: 8px; }
-.table-footer { justify-content: flex-end; }
+.table-tools, .table-footer, .table-actions { display: flex; gap: 4px; }
+.table-tools, .table-footer { margin-block: 8px; }
+.table-tools { flex-wrap: wrap; }
+.table-footer { align-items: center; justify-content: space-between; }
+.table-status { color: var(--cb-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.table-actions { flex: none; visibility: hidden; }
+.table-actions.is-visible { visibility: visible; }
 .table-editor .el-button + .el-button { margin-left: 0; }
 .table-instructions { margin-block: 6px; color: var(--cb-text-2); }
 .table-scroll {
@@ -383,21 +394,24 @@ th, td { padding: 0 8px; height: 32px; border-bottom: 1px solid var(--cb-border)
 th { text-align: start; background: var(--cb-surface); white-space: nowrap; font-weight: 600; }
 thead th + th, td { border-inline-start: 1px solid var(--cb-border); }
 tr:last-child > td, tbody tr:last-child > th { border-bottom: 0; }
-td { min-width: 72px; }
+td { min-width: 72px; position: relative; }
 td.numeric { text-align: end; font-family: var(--cb-font-num); font-variant-numeric: tabular-nums; }
 td > span { display: block; max-width: 26ch; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cell-placeholder { visibility: hidden; }
 td:focus-visible { outline: 2px solid var(--cb-accent); outline-offset: -2px; }
 td[aria-invalid='true'] { box-shadow: inset 0 -2px var(--cb-bad); }
 .row-index { text-align: center; }
 .row-index.selected { background: var(--cb-active); }
 .table-empty { text-align: center; font-family: inherit; color: var(--cb-text-2); }
-td input, td select {
-  width: 100%; min-width: 64px; height: 32px; box-sizing: border-box; padding: 4px;
-  border: 1px solid var(--cb-border-strong); border-radius: var(--cb-r-ctl);
+td > input, td > select {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%; block-size: 100%; padding: 0 8px;
+  border: 0; border-radius: var(--cb-r-ctl);
   corner-shape: squircle; background: var(--cb-surface-solid); color: var(--cb-text);
-  font: inherit;
+  font: inherit; text-align: inherit; font-variant-numeric: inherit;
 }
-td input:focus-visible, td select:focus-visible { outline: 2px solid var(--cb-accent); }
+td > input:focus-visible, td > select:focus-visible { outline: 2px solid var(--cb-accent); outline-offset: -2px; }
 .table-recovery, .paste-preview { padding: 8px; }
 .table-recovery pre { max-height: 180px; overflow: auto; }
 .table-error { color: var(--cb-bad); margin-block: 8px; }

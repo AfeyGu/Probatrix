@@ -20,7 +20,6 @@ const pendingAgent = computed(() => store.agent?.pending)
 const projectNotice = computed(() => {
   if (activeAgent.value?.completed) return `${activeAgent.value.name} 已完成，可以收回编辑权`
   if (activeAgent.value) return `${activeAgent.value.name} 持有编辑权，当前只读`
-  if (hasTableDraft.value) return '请先应用或取消表格中的修改'
   if (pendingAgent.value && hasDesktopController) {
     return `${pendingAgent.value.name} 请求编辑「${store.project.name}」`
   }
