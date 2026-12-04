@@ -1,8 +1,7 @@
 //! Probatrix 桌面宿主（Windows / Tauri 2）。
 //!
-//! 职责只有五件：开窗口、把窗口外框修成圆角、以无窗口方式拉起 Python 后台、等就绪后把
-//! WebView 指到 `http://127.0.0.1:<port>/`、退出时优雅回收后台。界面与计算全部由现有
-//! Vue + FastAPI 承担，宿主不内置任何业务逻辑。
+//! 宿主打开窗口，以无窗口方式启动 Python 后台，就绪后将 WebView 指到
+//! `http://127.0.0.1:<port>/`，退出时回收后台。界面与计算由 Vue + FastAPI 承担。
 //!
 //! 发布版使用 Windows 图形子系统（`windows_subsystem = "windows"`），副产物是没有任何
 //! 控制台窗口：本进程自身不分配控制台，子进程用 `CREATE_NO_WINDOW` 同样不分配。
@@ -11,13 +10,15 @@
 
 mod host;
 mod logging;
-mod rounding;
 mod ui;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tauri::{ipc::CapabilityBuilder, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 
 use crate::host::{Host, ReadyInfo, Startup};
 use crate::logging::Log;
@@ -48,19 +49,24 @@ fn main() {
                     .inner_size(WINDOW_WIDTH, WINDOW_HEIGHT)
                     .min_inner_size(960.0, 640.0)
                     .center()
-                    // 关掉 tao 的无装饰落影：它靠一圈隐藏的非客户区合成阴影，代价是客户区
-                    // 比窗口矩形各小 8 像素（可见内容外多一圈半透明带、边上出现深灰台阶），
-                    // 且这种模式只命中上边框缩放。关掉之后客户区等于整个窗口矩形：外圈干净，
-                    // 圆角直接落在可见内容上，保留四条缩放边。启动页继续使用系统标题栏。
+                    // 保留 tao 的完整无装饰窗口缩放边，外框由 Windows 合成。
                     .shadow(false)
                     .build()?;
 
+            // 自绘顶栏的窗口也使用 Windows 11 的标准圆角。旧系统会忽略此偏好。
+            if let Ok(hwnd) = window.hwnd() {
+                let _ = unsafe {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_WINDOW_CORNER_PREFERENCE,
+                        std::ptr::from_ref(&DWMWCP_ROUND).cast(),
+                        std::mem::size_of_val(&DWMWCP_ROUND) as u32,
+                    )
+                };
+            }
+
             let host = Arc::new(Host::new(Arc::clone(&log)));
             app.manage(HostState(Arc::clone(&host)));
-
-            // 外框圆角交给宿主：启动页期间窗口有系统标题栏，模块按 is_decorated 自己跳过；
-            // 前端 setDecorations(false) 之后随窗口事件跟上。
-            rounding::install(&window, Arc::clone(&log));
 
             Host::start(&host, exe_dir, {
                 let window = window.clone();

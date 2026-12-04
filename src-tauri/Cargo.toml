@@ -15,13 +15,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 serde_json = "1"
-# 窗口圆角外框：GDI 区域 + 窗口样式/显示器信息查询（见 src/rounding.rs）。
-# 宿主只构建 Windows 版本，这里不做目标条件声明。
-windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_UI_WindowsAndMessaging",
-] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
 
 # 发布版体积与启动时间优先；thin LTO 在体积与构建时长之间取平衡。
 [profile.release]
