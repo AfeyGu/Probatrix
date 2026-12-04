@@ -6,7 +6,7 @@
     POST   /api/templates/refresh        重扫模板目录（改代码免重启）
     GET    /api/templates/{tid}/schema   参数元信息（驱动表单/表格列）
     POST   /api/run                      单项计算 → RunResult
-    POST   /api/run-batch                批量计算 → 逐项 RunResult
+    POST   /api/run-batch                批量试算 → 逐项结果，可选省略 HTML
     GET    /api/project                  当前工程
     PUT    /api/project                  整体替换当前工程（前端持有编辑态）
     POST   /api/project/new              新建工程
@@ -47,7 +47,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel as APIModel
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from .agent import AgentSession, EditApplication, EditDecision, EditRequest, ItemBatch, ItemEdit, agent_params
 from .docstyle import DOC_CSS
@@ -147,6 +147,7 @@ class BatchReq(APIModel):
     template_id: str
     items: list[RunReq]
     strict: bool = False
+    include_html: bool = Field(default=True, description="在每项响应中附上计算书 HTML 正文")
 
 
 class ProjectDoc(APIModel):
@@ -315,7 +316,8 @@ def create_app(template_dir: str | Path | None = None, *, desktop: bool = False,
                 )
             seen_ids.add(item_id)
             result = _run(item, entry, req.strict, label=f"第 {i + 1} 项")
-            results.append({"id": item_id, **_result_json(result, diagnostics=diagnostics)})
+            data = _result_json(result, diagnostics=diagnostics, include_html=req.include_html)
+            results.append({"id": item_id, **data})
         return {"results": results}
 
     # ---- 工程 --------------------------------------------------------
@@ -727,14 +729,17 @@ def _trial_error(result: RunResult) -> str:
     return "请检查计算参数，或在桌面窗口查看详情。"
 
 
-def _result_json(r: RunResult, *, diagnostics: bool = True) -> dict[str, Any]:
+def _result_json(r: RunResult, *, diagnostics: bool = True,
+                 include_html: bool = True) -> dict[str, Any]:
     derived_errors = r.derived_errors
     if not diagnostics:
         derived_errors = dict.fromkeys(derived_errors, "自动取值失败，本次计算使用默认值")
     return {
         # md 不在预览响应里：图文报告的 md 与 html 各带一份同图 base64，
         # 每次计算都生成会让响应体近乎翻倍；导出 Markdown 走 /api/export/md。
-        "ok": r.ok, "html": r.html, "checks": r.checks,
+        "ok": r.ok,
+        **({"html": r.html} if include_html else {}),
+        "checks": r.checks,
         "metrics": r.metrics, "derived": r.derived,
         "derived_errors": derived_errors,
         "max_ratio": r.max_ratio, "all_ok": r.all_ok,

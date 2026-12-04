@@ -504,18 +504,23 @@ def test_error_text_isolation(desk, tmp_path: Path) -> None:
     assert trusted["file"] == str(tmp_path / "broken.py")    # 控制端照旧看全
     assert "Traceback" in trusted["error"] and "SECRET" in trusted["error"]
     boom = {"template_id": BOOM, "params": {}}
-    calls = (("/api/run", boom), ("/api/run-batch", {"template_id": BOOM, "items": [boom]}))
-    for url, body in calls:                     # 单项与批量都只回简短提示
+    batch = {"template_id": BOOM, "items": [boom]}
+    calls = (("/api/run", boom), ("/api/run-batch", batch),
+             ("/api/run-batch", batch | {"include_html": False}))
+    for url, body in calls:                     # 单项、完整批量和摘要批量都适用诊断规则
         def payload(headers: dict[str, str] | None = None) -> dict[str, Any]:
             r = client.post(url, json=body, headers=headers).json()
             return r["results"][0] if "results" in r else r
+        expect_html = body.get("include_html", True)
         got = payload()
         assert got["ok"] is False and got["error_title"] == "计算出错"
         assert got["error"] and "Traceback" not in got["error"]
         assert str(tmp_path) not in got["error"] and "SECRET" not in got["error"]
-        assert {"ok", "html", "checks", "error_title", "error"} <= set(got)
+        assert {"ok", "checks", "error_title", "error"} <= set(got)
+        assert ("html" in got) == expect_html
         full = payload(human(session))           # 控制端照旧完整
         assert "Traceback" in full["error"] and "SECRET" in full["error"]
+        assert ("html" in full) == expect_html
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as plain:
         errs = plain.get("/api/templates").json()["errors"]    # pip 模式仍给完整诊断
         assert "Traceback" in errs[0]["error"] and str(tmp_path) in errs[0]["file"]

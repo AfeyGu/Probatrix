@@ -34,6 +34,8 @@ probatrix serve --templates examples
 脚本编辑期间界面只读，参数可复制，预览和导出可用。点「收回编辑权」后核对改动，再保存 `.pbproj`。接入方式与完整示例见
 **[docs/manual/07-Agent批量计算.md](docs/manual/07-Agent批量计算.md)**（仅桌面版，浏览器版没有这项协作）。
 
+桌面版和浏览器版均支持脚本调用 `POST /api/run-batch` 试算。在请求中设 `"include_html": false` 可只取验算数据和错误信息。 [批量试算与摘要](docs/manual/07-Agent批量计算.md#批量试算与摘要)
+
 ## 写一个计算模板
 
 第一次写模板，可以先复制软件自带的钢梁示例，改名字并跑出自己的计算书。[模板快速开始](docs/manual/03-模板快速开始.md)

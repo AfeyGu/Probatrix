@@ -67,8 +67,9 @@ Windows 桌面入口（src-tauri/）
                  check() 一等公民：正文判定行 + 末尾自动「验算结论汇总」表 + max_ratio；
                  all_ok 三态：无验算项 None（不适用）/ 全满足 True / 否则 False；
                  metric(name, 值)：批量表格附加指标列（不进正文，随 RunResult.metrics 到前端动态成列）
-  → server.py    FastAPI：/api/templates、/api/run(-batch)（响应含 html；md 是按需导出物，
-                 走 /api/export/md 重算一次）、表格 schema 与单表校验、/api/project（顶层带 server_id，前端把
+  → server.py    FastAPI：/api/templates、/api/run(-batch)（默认附 html；批量试算可设
+                 include_html=false 省去响应里的正文）、/api/export/md 按需重算并导出 Markdown、
+                 表格 schema 与单表校验、/api/project（顶层带 server_id，前端把
                  保存句柄绑定到它，服务重启即失效）、/api/hash-check（单请求内按文件
                  去重）、/api/export/html、/api/doc.css；
                  桌面形态另有 /api/agent（见上方「桌面 Agent 协作」）；

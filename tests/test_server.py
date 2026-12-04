@@ -243,19 +243,29 @@ def test_run_error_visible(client: TestClient) -> None:
 
 
 def test_run_batch(client: TestClient) -> None:
-    r = client.post("/api/run-batch", json={
+    body = {
         "template_id": "gl.calc",
         "items": [
             {"template_id": "gl.calc", "name": "GL-1", "params": {}},
             {"template_id": "gl.calc", "name": "GL-2", "params": {"Mx": 500}},
             {"template_id": "gl.calc", "name": "GL-3", "params": {"Wx": 0}},  # 坏行
         ],
-    })
-    results = r.json()["results"]
+    }
+    full = client.post("/api/run-batch", json=body)
+    assert full.status_code == 200, full.text
+    results = full.json()["results"]
     assert [x["id"] for x in results] == ["GL-1", "GL-2", "GL-3"]
     assert results[0]["all_ok"] is True
     assert results[1]["all_ok"] is False
     assert results[2]["ok"] is False and "Wx" in results[2]["error"]
+    assert results[0]["html"] and results[1]["html"] and results[2]["html"] == ""
+
+    summary = client.post("/api/run-batch", json=body | {"include_html": False})
+    assert summary.status_code == 200, summary.text
+    assert summary.json()["results"] == [
+        {key: value for key, value in item.items() if key != "html"}
+        for item in results
+    ]
 
 
 def test_run_batch_rejects_template_mismatch(client: TestClient, tmp_path: Path) -> None:
