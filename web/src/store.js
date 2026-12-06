@@ -66,9 +66,8 @@ applyTheme(store.pref.theme)
 let templateSelection = null
 const runTimers = new Map()
 const runningRequests = new Map()
-// 参数已改、结果未重算的项：导出前据此补算，防止改参后立即导出拿到旧结果。
-// 手动重算模板不代用户触发，导出时点名提示。
-const dirtyIds = new Set()
+// 参数已改、结果未重算的项。界面据此标记旧结果，导出前也用它确认计算结果。
+const dirtyIds = reactive(new Set())
 let serverId = ''                     // 本次服务进程的标识（后端 GET /api/project 带出）
 let syncTimer
 let projectRevision
@@ -231,6 +230,19 @@ export function activeItem() {
   return store.project.items.find(i => i.id === store.activeItemId) ?? null
 }
 
+/** 侧栏、预览和批量表共用计算状态，参数已改时标出待重算。 */
+export function itemResultStatus(itemId) {
+  if (store.tableReviews.has(itemId)) return { label: '待复核', type: 'warning', fresh: false }
+  if (store.runningIds.has(itemId)) return { label: '计算中', type: 'info', fresh: false }
+  if (dirtyIds.has(itemId)) return { label: '待重算', type: 'warning', fresh: false }
+  const result = store.results[itemId]
+  if (!result) return { label: '待计算', type: 'info', fresh: false }
+  if (!result.ok) return { label: '出错', type: 'danger', fresh: true }
+  if (result.all_ok === true) return { label: '满足', type: 'success', fresh: true }
+  if (result.all_ok === false) return { label: '不满足', type: 'danger', fresh: true }
+  return { label: '无验算', type: 'info', fresh: true }
+}
+
 export async function addItem(templateId) {
   if (projectReadOnly()) return null
   const project = store.project
@@ -310,6 +322,7 @@ export function deleteItem(id) {
   store.staleIds.delete(id)
   store.tableReviews.delete(id)
   clearItemResult(id)
+  dirtyIds.delete(id)
   syncDebounced()
   if (store.activeItemId === id) {
     store.activeItemId = itemsOf(store.currentTemplateId)[0]?.id ?? null
@@ -504,15 +517,17 @@ async function adoptProject(doc, replaced = false) {
       unchanged.set(item.id, item)
     } else {
       clearItemResult(item.id)
+      dirtyIds.delete(item.id)
       store.staleIds.delete(item.id)
     }
   }
-  dirtyIds.clear()                       // 新工程快照：所有结果都视为对应当前参数
   serverId = doc.server_id ?? ''
   const items = doc.items.map(item => unchanged.get(item.id) ?? item)
   store.project = { name: doc.name, items, views: doc.views ?? {} }
+  // 同一项沿用本地结果时，也保留其待重算状态。服务端结果对应本次工程快照。
   for (const [id, result] of Object.entries(doc.results ?? {})) {
     clearItemResult(id)
+    dirtyIds.delete(id)
     store.results[id] = result
   }
   receiveAgentState(doc)

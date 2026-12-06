@@ -111,16 +111,13 @@ Windows 桌面入口（src-tauri/）
 - **导出页模板用 `@@MARKER@@` 占位 + `str.replace`**，不能用 `str.format`（CSS 花括号冲突）。
 - **管线是 items → HTML 直通**（无隐式 md 解析层）：结构只由 Builder API 决定，文本一律 `_esc` 后进 `_inline`（仅 `**粗体**`），转义与行内格式契约由 `tests/test_html_contract.py` 锁定。改渲染须同步《计算书排版》的「内容语法契约」。`markdown(text)` 是显式例外：整篇 Markdown 经 `md.py` 排成块级结构（标题/代码块/列表/表格/引用），`p()` 仍永不解析。 [计算书排版](docs/manual/06-计算书排版.md#内容语法契约)
 
-## 界面设计系统（v2-pro 通透风，改样式前先看这段）
+## 界面设计系统
 
-- **UI 设计标准（v2-pro 定稿）见 `docs/subsystems/UI设计规范.md`**：三档半径（squircle 变曲率）、Mica/Acrylic 三级材质、全按钮无突出色等硬规则；新增或修改界面一律遵照该文档。设计稿真源在 `ui-concepts/`（`v2-pro.html` 为实现基准，其余三版为历史方案对照）。
-
-- **所有颜色走 App.vue `:root` 的 `--cb-*` token**（画布与色斑/材质/文字/语义色/三档半径/字体三级），Element Plus 的 `--el-*` 映射到 token。**改配色只改 token，不硬编码色值**。
-- **主题切换 = 换 `data-theme` 属性下的色组**（雾蓝/素白/暖砂三套画布色相，材质与半径不变；暗色暂不做）。新主题只需在 App.vue 加一个 `:root[data-theme=…]` 块。
-- EP 的 `--el-color-primary-light-3/5/7/8/9`、`-dark-2` 是编译期字面量，**换主色必须逐个覆盖**，只改 `--el-color-primary` 会让 plain 按钮/标签还是旧色。
-- 硬规则（详见 `docs/subsystems/UI设计规范.md` §6）：半径只许三档（卡 24 / 工作区输入 12 / 操作胶囊 999px），禁止自定半径；按钮统一玻璃胶囊、无实心突出色；阴影蓝灰调双层；常规过渡 150–200ms，视图切换的选中胶囊在轨道内滑动；数值等宽（`--cb-font-num` + tabular-nums）；光自上来（上缘 1px 高光、下缘暗线）。
-- 双密度：批量表格保持紧凑（small/13px/单行），其余界面 14px 带呼吸感；批量表格列 min-width 由表头文字单行宽度算出（`colMinW`），单元格 nowrap。
-- 文档预览区（.cb-doc）是正式纸感（衬线/黑白/2px 直角，`.doc-paper` 显式白底），与界面风格刻意分区——预览必须与导出一致，改排版只改 `docstyle.py`。
+- 工作台布局与组件约定见 [UI 设计规范](docs/subsystems/UI设计规范.md)，可打开 [工作台评审稿](ui-concepts/v4-workbench.html)。
+- 单项使用计算项、参数、计算书三栏，按工作区宽度切换计算项下拉和参数／预览。批量占满工作区，名称与结论固定，行内菜单提供计算项操作。
+- `App.vue` 的 `--cb-*` 令牌供组件与 Element Plus 共享。`data-theme` 切换雾蓝／素白／暖灰。Element Plus 的主色及亮暗变体都从当前色组派生。
+- 批量表格保持 13px 紧凑密度，`colMinW` 计算单行列头所需宽度。Excel 粘贴按可见参数格定位，跟随列显隐配置。
+- `.doc-paper` 白底、2px 圆角。预览与导出的 `.cb-doc` 正文排版由 `docstyle.py` 提供。
 
 ## 前端易错点（都踩过）
 
@@ -131,9 +128,9 @@ Windows 桌面入口（src-tauri/）
 - **EP 的 el-scrollbar 滚动条默认 hover 才显示**（v-show 的 display:none）——要常显必须 `display:block !important`，只覆盖 opacity 无效；thumb 宽度由 EP 在 resize/scroll 时计算，改容器宽度后要触发 window resize 才会更新。
 - **BatchView 的控件类型函数是 `cellType`，SingleView 的是 `controlType`**——同名不同文件，混用会运行时白屏（踩过：统一设置弹窗空白）。
 - 读 el-table 样式别读根元素的 borderColor——未设置的边 fallback 到 currentColor，会误判成深色；要看 td/th 具体边的 style+width+color。
-- **表格透明化后冻结列必须给遮挡底色**：EP 的冻结列（fixed）是 sticky 覆盖层，靠自身背景遮挡横滚内容——表格整体设透明（落在玻璃卡内）时，必须给 `.el-table-fixed-column--left/--right` 的 td/th 不透明底色（含 hover 态），否则中间列内容会穿透固定列（踩过）。
+- **冻结列使用实色底**。Element Plus 通过 sticky 单元格覆盖横向滚过的内容，`.el-table-fixed-column--left/--right` 的 td/th 在默认和 hover 状态都需要不透明背景。
 - label 里包 el-button **不会**触发关联 file input（交互元素拦截转发），要用 `input.click()`。
-- **预览纸面 `.doc-paper` 必须显式白底**：`.cb-doc` 本身无背景色，历史上靠白底 pane “透”出白色；pane 改为玻璃卡后必须给 `.doc-paper` 自建白底 + 2px 直角 + 纸感阴影，否则纸面会透出玻璃色。
+- `.cb-doc` 提供正文排版。`.doc-paper` 提供白底和纸面边框，计算书在任何配色下都有白底。
 
 ## Git 约定
 

@@ -1,23 +1,104 @@
 <script setup>
-/** 批量视图：一行一个构件；列显隐、统一设置、Excel 粘贴、行内比值/结论。 */
-import { computed, nextTick, ref } from 'vue'
+/** 批量视图：一行一个构件；列显隐、统一设置、Excel 粘贴、行内比值/结论。
+ *
+ * 布局按 v4 工作台：表格占满工作区，模板选择（由 App 经 #template 插槽注入）与批量操作
+ * 收在同一条顶栏，统计条紧随其后；名称与结论靠左固定、最大比值靠前、行操作收进右侧
+ * 64px 的 ⋯ 菜单。容器窄于 640px 时结论列不再固定，让参数列仍能横滚到视野中间。
+ */
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import TableEditor from './TableEditor.vue'
 import { tableSummary } from '../tableInput'
 import { store, itemsOf, visibleParams, hiddenCols, toggleCol, changeItem,
          runAll, addItem, copyItem, deleteItem, moveItem, applyToAll,
-         exportItemHtml, exportItemMd, projectReadOnly, paramText, applyTable } from '../store'
+         exportItemHtml, exportItemMd, projectReadOnly, paramText, applyTable,
+         itemResultStatus } from '../store'
+
+const emit = defineEmits({
+  /** 打开单项视图：App 负责切视图、必要时切模板 */
+  'open-item': id => typeof id === 'string',
+})
+
+const uid = useId()
+const titleId = `${uid}-batch-title`
+const root = ref(null)
 
 const templateId = computed(() => store.currentTemplateId)
 const items = computed(() => itemsOf(templateId.value))
 const cols = computed(() => visibleParams(templateId.value))
 const readOnly = computed(projectReadOnly)
+/** 当前模板的参数声明是否已就绪（切换模板期间 schema 还是上一份） */
+const schemaReady = computed(() => !!store.schema && store.schema.template_id === templateId.value)
+/** 写入口要可写、有模板、且参数声明已就绪：批量视图在模板未就绪（甚至没有模板）时也会挂载 */
+const writable = computed(() => !readOnly.value && !!templateId.value && schemaReady.value)
 
 const runningAny = computed(() => items.value.some(i => store.runningIds.has(i.id)))
+const runningCount = computed(() => items.value.filter(i => store.runningIds.has(i.id)).length)
+
+// ---- 容器宽度：窄容器下结论列不再固定（固定列会挤掉参数列的视野）----
+const containerWidth = ref(0)
+let observer = null
+onMounted(() => {
+  if (!root.value || typeof ResizeObserver === 'undefined') return
+  observer = new ResizeObserver(([entry]) => { containerWidth.value = entry.contentRect.width })
+  observer.observe(root.value)
+})
+onBeforeUnmount(() => { observer?.disconnect(); observer = null })
+const compact = computed(() => containerWidth.value > 0 && containerWidth.value < 640)
+const nameWidth = computed(() => (compact.value ? 148 : 176))
+const verdictFixed = computed(() => (compact.value ? false : 'left'))
+
+/** 真正滚动的元素是 el-table 内部的 el-scrollbar 包裹层（见 scrollbar-tabindex）。
+ *  它是 div，EP 不给它名字，这里补一个，让读屏听到「批量参数表格」。 */
+const scrollName = '批量参数表格，可用方向键滚动'
+function nameScrollWrap() {
+  const wrap = root.value?.querySelector?.('.el-table__body-wrapper .el-scrollbar__wrap')
+  if (!wrap || wrap.getAttribute('aria-label') === scrollName) return
+  wrap.setAttribute('role', 'group')
+  wrap.setAttribute('aria-label', scrollName)
+}
+/** 表格只在「模板参数就绪且有行」时挂载：它挂载/换模板后补一次可访问名 */
+const tableShown = computed(() => schemaReady.value && items.value.length > 0)
+watch(tableShown, shown => { if (!shown) return; nextTick().then(nameScrollWrap); },
+      { immediate: true, flush: 'post' })
+
+// ---- 行状态：与侧栏、单项视图同源（满足/不满足/无验算/出错/待重算/计算中/待复核）----
+function statusOf(id) { return itemResultStatus(id) }
+function runningOf(id) { return store.runningIds.has(id) }
+/** 与当前参数对应的失败结果：结论列显示「出错」并挂原因提示 */
+function failedOf(id) {
+  const result = store.results[id]
+  return !!result && !result.ok && itemResultStatus(id).fresh
+}
+function errorText(id) {
+  const result = store.results[id]
+  if (!result) return ''
+  return result.error_title ? `${result.error_title}\n${result.error}` : String(result.error)
+}
+/** 只有与当前参数对应的成功结果才出比值：旧结果与计算中一律留空 */
+function ratioOf(id) {
+  const result = store.results[id]
+  if (!itemResultStatus(id).fresh || !result?.ok || result.max_ratio == null) return null
+  return result.max_ratio.toFixed(2)
+}
+function passedOf(id) {
+  const result = store.results[id]
+  return !!(itemResultStatus(id).fresh && result?.ok && result.all_ok !== false)
+}
+
 const summary = computed(() => {
-  const rs = items.value.map(i => store.results[i.id]).filter(r => r?.ok)
-  const bad = rs.filter(r => r.all_ok === false).length
-  return { total: items.value.length, done: rs.length, bad }
+  let done = 0, bad = 0, failed = 0, waiting = 0
+  for (const item of items.value) {
+    if (store.runningIds.has(item.id)) continue
+    const result = store.results[item.id]
+    // 旧结果不参与统计：它对应的不是当前参数
+    if (!itemResultStatus(item.id).fresh) { waiting++; continue }
+    if (!result) { waiting++; continue }
+    if (!result.ok) { failed++; continue }
+    done++
+    if (result.all_ok === false) bad++
+  }
+  return { total: items.value.length, done, bad, failed, waiting }
 })
 
 const tableDialog = ref(null)
@@ -59,6 +140,7 @@ const tableParams = computed(() => (store.schema?.params ?? []).filter(p => p.ty
 const hasTableReplacement = computed(() => !!Object.keys(uniTables.value).length)
 
 function openUni() {
+  if (!writable.value) return
   const items = itemsOf(templateId.value)
   if (!items.length) { ElMessage.info('先加一行再统一设置'); return }
   const val = {}
@@ -133,20 +215,30 @@ function derivedText(row, p) {
 }
 
 // ---- Excel 粘贴：TSV → 可见参数列，从焦点格起向右铺开，行数不够自动补行 ----
+/** 参数列的单元格类名（el-table-column 的 class-name）。粘贴只认这些格子：
+ *  结论、最大比值、结果指标与操作列都在参数列旁边，绝不能当参数写进去。 */
+const PARAM_CELL = 'batch-param-cell'
+
+function parameterCells(tr) {
+  return Array.prototype.filter.call(
+    tr.children, cell => cell.classList?.contains(PARAM_CELL))
+}
+
 /** 焦点所在的表格位置：行下标（items）与可见参数列下标。
- *  表格首列是固定的「名称」列、参数列之后是「操作」列——只有焦点落在参数列
- *  上才返回位置；名称框、操作列、表头、表格外一律返回 null（放行原生粘贴，
- *  否则按第 0 行第 0 列回退会把粘贴文本误写进第一行的参数）。 */
+ *  参数列前面还有名称、结论、最大比值三列，且固定列在 DOM 里排在最前，
+ *  所以列下标不能拿 td.cellIndex 直接算——只能从参数格自身在行内的先后顺序数出来。
+ *  焦点不在参数格（名称框、结果列、操作列、表头、表格外）时返回 null，放行原生粘贴。 */
 function pasteOrigin(e) {
   const node = e.target instanceof Element ? e.target : document.activeElement
   const td = node?.closest?.('.el-table__body td')
   const tr = node?.closest?.('.el-table__body tr')
-  if (!td || !tr) return null
+  if (!td || !tr || !td.classList.contains(PARAM_CELL)) return null
   const rowIndex = tr.parentElement
     ? Array.prototype.indexOf.call(tr.parentElement.children, tr) : -1
   if (rowIndex < 0 || rowIndex >= items.value.length) return null
-  if (td.cellIndex <= 0 || td.cellIndex > cols.value.length) return null
-  return { row: rowIndex, col: td.cellIndex - 1 }
+  const col = parameterCells(tr).indexOf(td)
+  if (col < 0 || col >= cols.value.length) return null
+  return { row: rowIndex, col }
 }
 
 /** 布尔列：TRUE/FALSE/1/0/是/否（不分大小写）→ 布尔；认不出的保持原样 */
@@ -159,11 +251,11 @@ function coerceBool(v) {
 }
 
 function onPaste(e) {
-  if (readOnly.value) return
+  if (!writable.value) return
   const text = e.clipboardData?.getData('text/plain')
   if (!text) return
   const start = pasteOrigin(e)
-  if (!start) return          // 焦点不在参数格（名称框/操作列/表格外）：放行原生粘贴
+  if (!start) return          // 焦点不在参数格（名称框/结果列/操作列/表格外）：放行原生粘贴
   // 只剪行尾换行：Excel 复制时行首空单元格要留住（那格占位，不把整行左移一格）
   const rows = text.replace(/\r?\n$/, '').split(/\r?\n/).filter(Boolean).map(line => line.split('\t'))
   if (!rows.length) return
@@ -206,11 +298,6 @@ function onPaste(e) {
     changeItem(item.id)
   })
   ElMessage.success(`粘贴 ${rows.length} 行${appended ? `（新增 ${appended} 行）` : ''}，开始重算`)
-}
-
-function ratioText(r) {
-  if (!r?.ok) return null
-  return r.max_ratio == null ? null : r.max_ratio.toFixed(2)
 }
 
 // ---- 结果指标列（模板经 b.metric() 输出，如 A端支座配筋）----
@@ -258,129 +345,205 @@ async function onExportRowMd(row) {
     ElMessage.success(`已导出 ${row.name}.md`)
   } catch (e) { ElMessage.error(e.message) }
 }
+
+/** 打开单项：表格里有未应用的草稿时先让人处理（切换视图会卸载编辑器，草稿就丢了） */
+function openSingle(id) {
+  if (store.tableDrafts.size) {
+    ElMessage.info('请先应用或取消表格中的修改')
+    return
+  }
+  emit('open-item', id)
+}
+
+/** 行操作菜单：一律按 id 找回当前行（上移/删除后旧行对象可能已不在表里） */
+async function onRowCommand(row, command) {
+  const current = items.value.find(item => item.id === row?.id)
+  if (!current) return
+  if (command === 'open') openSingle(current.id)
+  else if (command === 'copy') copyItem(current.id)
+  else if (command === 'up') moveItem(templateId.value, current.id, -1)
+  else if (command === 'down') moveItem(templateId.value, current.id, 1)
+  else if (command === 'html') await onExportRow(current)
+  else if (command === 'md') await onExportRowMd(current)
+  else if (command === 'delete') deleteItem(current.id)
+}
 </script>
 
 <template>
-  <div class="batch glass-panel" @paste="onPaste">
-    <div class="toolbar">
-      <el-button type="primary" plain :disabled="readOnly" @click="addItem(templateId)">＋ 加一行</el-button>
-      <el-button :loading="runningAny" @click="runAll(templateId)">全部重算</el-button>
-      <el-button :disabled="readOnly" @click="openUni">统一设置</el-button>
-      <el-popover v-model:visible="colVisible" width="260" trigger="click">
-        <template #reference>
-          <el-button :disabled="readOnly">列显隐</el-button>
-        </template>
-        <div v-for="p in store.schema?.params || []" :key="p.name" class="col-row">
-          <el-checkbox
-            :model-value="!hiddenCols(templateId).includes(p.name)" :disabled="readOnly"
-            @change="v => toggleCol(templateId, p.name, v)">
-            {{ p.label || p.name }}<span v-if="p.unit" class="unit">（{{ p.unit }}）</span>
-          </el-checkbox>
-        </div>
-      </el-popover>
-      <span class="summary">
-        共 {{ summary.total }} 行
-        <template v-if="summary.done">，已算 {{ summary.done }}</template>
-        <template v-if="summary.bad">，<b class="bad">{{ summary.bad }} 行不满足</b></template>
+  <div ref="root" class="batch" @paste="onPaste">
+    <header class="batch-header">
+      <div class="batch-context">
+        <h1 :id="titleId" class="batch-title">批量计算</h1>
+        <!-- App 注入模板标签与选择器（模板列表只有 App 知道） -->
+        <slot name="template" />
+      </div>
+      <div class="batch-tools">
+        <el-button type="primary" plain :disabled="!writable" @click="addItem(templateId)">＋ 加一行</el-button>
+        <el-button :loading="runningAny" @click="runAll(templateId)">全部重算</el-button>
+        <el-button :disabled="!writable" @click="openUni">统一设置</el-button>
+        <el-popover v-model:visible="colVisible" trigger="click"
+                    width="min(260px, calc(100vw - 32px))">
+          <template #reference>
+            <el-button :disabled="!writable">列显隐</el-button>
+          </template>
+          <div v-for="p in store.schema?.params || []" :key="p.name" class="col-row">
+            <el-checkbox
+              :model-value="!hiddenCols(templateId).includes(p.name)" :disabled="readOnly"
+              @change="v => toggleCol(templateId, p.name, v)">
+              {{ p.label || p.name }}<span v-if="p.unit" class="unit">（{{ p.unit }}）</span>
+            </el-checkbox>
+          </div>
+        </el-popover>
+      </div>
+    </header>
+
+    <!-- 没有计算项时让空状态说话，不摆一行「共 0 行」 -->
+    <div v-if="items.length" class="batch-strip">
+      <span class="stat">共 <b>{{ summary.total }}</b> 行</span>
+      <span v-if="summary.done" class="stat">已算 <b>{{ summary.done }}</b></span>
+      <span v-if="summary.bad" class="stat bad-count">{{ summary.bad }} 行不满足</span>
+      <span v-if="summary.failed" class="stat bad-count">{{ summary.failed }} 行出错</span>
+      <span v-if="runningCount" class="stat">计算中 <b>{{ runningCount }}</b></span>
+      <span v-if="summary.waiting" class="stat">待算 <b>{{ summary.waiting }}</b></span>
+      <span v-if="writable" class="hint">
+        支持从 Excel 直接 Ctrl+V 粘贴（从光标所在参数格起按可见列向右对齐，行数不够自动补行）
       </span>
-      <span v-if="!readOnly" class="hint">支持从 Excel 直接 Ctrl+V 粘贴（从光标所在格起按可见列向右对齐，行数不够自动补行）</span>
     </div>
 
-    <el-table :data="items" row-key="id" size="small" border
-              class="grid">
-      <el-table-column label="名称" width="150" fixed="left">
-        <template #default="{ row }">
-          <el-input v-model="row.name" size="small" aria-label="计算项名称"
-                    :readonly="readOnly" @change="changeItem(row.id)" />
-        </template>
-      </el-table-column>
+    <!-- 真正的空状态：没有模板 / 模板参数未就绪 / 这个模板还没有计算项 -->
+    <div v-if="!templateId" class="batch-empty" role="status">
+      <strong>还没有选择模板</strong>
+      <span>在上方选择模板后，即可按行录入参数、批量计算。</span>
+    </div>
 
-      <el-table-column v-for="p in cols" :key="p.name" :min-width="colMinW(p)">
-        <template #header>
-          {{ p.label || p.name }}<span v-if="p.unit" class="unit">{{ p.unit }}</span>
-        </template>
-        <template #default="{ row }">
-          <el-button v-if="p.type === 'table'" size="small" text
-                     :aria-label="`${row.name} · ${p.label || p.name} · ${tableSummary(p, row.params[p.name])}`"
-                     @click="openTable(row, p)">
-            {{ tableSummary(p, row.params[p.name]) }}
-          </el-button>
-          <span v-else-if="cellType(p) === 'derived'" class="derived-cell">
-            <span class="derived-val">{{ derivedText(row, p) }}</span>
-            <span class="derived-tag"
-                  :class="{ warn: derivedFailed(row, p) }"
-                  :title="derivedFailed(row, p) ? '自动取值失败，本次计算用了默认值' : '由前面的选择自动带出'">
-              {{ derivedFailed(row, p) ? '默认值' : '自动' }}
+    <div v-else-if="!schemaReady" class="batch-empty" role="status">
+      <strong>正在加载模板参数</strong>
+      <span>模板声明可用后，批量表格会自动出现。</span>
+    </div>
+
+    <div v-else-if="!items.length" class="batch-empty" role="status">
+      <strong>这个模板还没有计算项</strong>
+      <span>一行是一个构件，加一行填参数即自动计算。</span>
+      <el-button :disabled="!writable" @click="addItem(templateId)">＋ 加一行</el-button>
+    </div>
+
+    <!-- 焦点落在表内的滚动包裹层（:scrollbar-tabindex），这里只做命名区域 -->
+    <div v-else class="table-scroll" role="region" :aria-labelledby="titleId"
+         :aria-busy="runningAny ? 'true' : undefined">
+      <el-table :data="items" row-key="id" size="small" border height="100%"
+                class="grid" :scrollbar-tabindex="0">
+        <!-- 名称：可改名；右侧图标打开单项（键盘可达，菜单里也有同名动作） -->
+        <el-table-column label="名称" :width="nameWidth" fixed="left" class-name="name-cell">
+          <template #default="{ row }">
+            <div class="name-box">
+              <el-input v-model="row.name" size="small" class="name-input"
+                        :readonly="readOnly" :title="row.name"
+                        aria-label="计算项名称" @change="changeItem(row.id)" />
+              <el-button size="small" text class="name-open"
+                         :aria-label="`打开单项：${row.name}`" :title="`打开单项：${row.name}`"
+                         @click="openSingle(row.id)">↗</el-button>
+            </div>
+          </template>
+        </el-table-column>
+
+        <!-- 结论：与当前参数对应的计算状态；出错时可聚焦读原因 -->
+        <el-table-column label="结论" width="96" :fixed="verdictFixed" class-name="verdict-cell">
+          <template #default="{ row }">
+            <el-tooltip v-if="failedOf(row.id)" placement="top" :show-after="120"
+                        :trigger="['hover', 'focus']">
+              <template #content>
+                <pre class="tip-pre">{{ errorText(row.id) }}</pre>
+              </template>
+              <el-tag size="small" :type="statusOf(row.id).type" class="verdict-tag" tabindex="0">
+                {{ statusOf(row.id).label }}
+              </el-tag>
+            </el-tooltip>
+            <el-tag v-else size="small" :type="statusOf(row.id).type">
+              {{ statusOf(row.id).label }}
+            </el-tag>
+          </template>
+        </el-table-column>
+
+        <!-- 最大比值：贴近开头；旧结果与计算中不出数字 -->
+        <el-table-column label="最大比值" width="104" align="right" class-name="ratio-cell">
+          <template #default="{ row }">
+            <span v-if="runningOf(row.id)" class="ratio-pending" aria-label="计算中">…</span>
+            <b v-else-if="ratioOf(row.id) != null" class="ratio-val" :class="passedOf(row.id) ? 'ok' : 'over'">
+              {{ ratioOf(row.id) }}
+            </b>
+            <span v-else class="ratio-empty">—</span>
+          </template>
+        </el-table-column>
+
+        <!-- 参数列挂 batch-param-cell：Excel 粘贴靠它认出「哪些格子是参数」
+             （结论/最大比值列在它之前，不能按下标推列号；常量与脚本共用一处） -->
+        <el-table-column v-for="p in cols" :key="p.name" :min-width="colMinW(p)"
+                         :class-name="PARAM_CELL">
+          <template #header>
+            {{ p.label || p.name }}<span v-if="p.unit" class="unit">{{ p.unit }}</span>
+          </template>
+          <template #default="{ row }">
+            <el-button v-if="p.type === 'table'" size="small" text
+                       :aria-label="`${row.name} · ${p.label || p.name} · ${tableSummary(p, row.params[p.name])}`"
+                       @click="openTable(row, p)">
+              {{ tableSummary(p, row.params[p.name]) }}
+            </el-button>
+            <span v-else-if="cellType(p) === 'derived'" class="derived-cell">
+              <span class="derived-val">{{ derivedText(row, p) }}</span>
+              <span class="derived-tag"
+                    :class="{ warn: derivedFailed(row, p) }"
+                    :title="derivedFailed(row, p) ? '自动取值失败，本次计算用了默认值' : '由前面的选择自动带出'">
+                {{ derivedFailed(row, p) ? '默认值' : '自动' }}
+              </span>
             </span>
-          </span>
-          <span v-else-if="readOnly" class="metric-cell">{{ paramText(row.params[p.name]) }}</span>
-          <el-select v-else-if="cellType(p) === 'select'" v-model="row.params[p.name]"
-                     size="small" @change="changeItem(row.id)">
-            <el-option v-for="c in p.choices" :key="c" :value="c" :label="c" />
-          </el-select>
-          <el-input-number v-else-if="cellType(p) === 'number'" v-model="row.params[p.name]"
-                           size="small" :controls="false" class="num"
-                           @change="changeItem(row.id)" />
-          <el-switch v-else-if="cellType(p) === 'switch'" v-model="row.params[p.name]"
-                     size="small" @change="changeItem(row.id)" />
-          <el-input v-else v-model="row.params[p.name]" size="small"
-                    @change="changeItem(row.id)" />
-        </template>
-      </el-table-column>
+            <span v-else-if="readOnly" class="metric-cell">{{ paramText(row.params[p.name]) }}</span>
+            <el-select v-else-if="cellType(p) === 'select'" v-model="row.params[p.name]"
+                       size="small" @change="changeItem(row.id)">
+              <el-option v-for="c in p.choices" :key="c" :value="c" :label="c" />
+            </el-select>
+            <el-input-number v-else-if="cellType(p) === 'number'" v-model="row.params[p.name]"
+                             size="small" :controls="false" class="num"
+                             @change="changeItem(row.id)" />
+            <el-switch v-else-if="cellType(p) === 'switch'" v-model="row.params[p.name]"
+                       size="small" @change="changeItem(row.id)" />
+            <el-input v-else v-model="row.params[p.name]" size="small"
+                      @change="changeItem(row.id)" />
+          </template>
+        </el-table-column>
 
-      <el-table-column label="比值" width="90">
-        <template #default="{ row }">
-          <span v-if="store.runningIds.has(row.id)">…</span>
-          <b v-else-if="ratioText(store.results[row.id]) != null"
-             :class="store.results[row.id].all_ok ? 'ok' : 'over'">
-            {{ ratioText(store.results[row.id]) }}
-          </b>
-        </template>
-      </el-table-column>
+        <el-table-column v-for="k in metricKeys" :key="k" :min-width="metricMinW(k)"
+                         class-name="metric-column">
+          <template #header>{{ k }}</template>
+          <template #default="{ row }">
+            <span class="metric-cell">{{ store.results[row.id]?.metrics?.[k] ?? '' }}</span>
+          </template>
+        </el-table-column>
 
-      <el-table-column label="结论" width="90">
-        <template #default="{ row }">
-          <el-tag v-if="store.tableReviews.has(row.id)" size="small" type="warning">待复核</el-tag>
-          <el-tag v-else-if="tableParams.length && !store.results[row.id]" size="small" type="info">
-            {{ store.runningIds.has(row.id) ? '计算中' : '待重算' }}
-          </el-tag>
-          <el-tag v-else-if="store.results[row.id]?.ok" size="small"
-                  :type="store.results[row.id].all_ok === false ? 'danger'
-                    : store.results[row.id].all_ok === true ? 'success' : 'info'">
-            {{ store.results[row.id].all_ok === false ? '不满足'
-              : store.results[row.id].all_ok === true ? '满足' : '无验算' }}
-          </el-tag>
-          <el-tooltip v-else-if="store.results[row.id]" placement="top">
-            <template #content>
-              <pre class="tip-pre">{{ store.results[row.id].error_title }}&#10;{{ store.results[row.id].error }}</pre>
-            </template>
-            <el-tag size="small" type="warning">出错</el-tag>
-          </el-tooltip>
-        </template>
-      </el-table-column>
-
-      <el-table-column v-for="k in metricKeys" :key="k" :min-width="metricMinW(k)">
-        <template #header>{{ k }}</template>
-        <template #default="{ row }">
-          <span class="metric-cell">{{ store.results[row.id]?.metrics?.[k] ?? '' }}</span>
-        </template>
-      </el-table-column>
-
-      <el-table-column label="操作" width="208" fixed="right">
-        <template #default="{ row }">
-          <el-button size="small" text type="primary" title="上移"
-                     :disabled="readOnly || !canMove(row, -1)"
-                     @click="moveItem(templateId, row.id, -1)">↑</el-button>
-          <el-button size="small" text type="primary" title="下移"
-                     :disabled="readOnly || !canMove(row, 1)"
-                     @click="moveItem(templateId, row.id, 1)">↓</el-button>
-          <el-button size="small" text type="primary" :disabled="readOnly" @click="copyItem(row.id)">复制</el-button>
-          <el-button size="small" text type="primary" title="导出 HTML" @click="onExportRow(row)">导出</el-button>
-          <el-button size="small" text type="primary" title="导出 Markdown" @click="onExportRowMd(row)">MD</el-button>
-          <el-button size="small" text type="danger" :disabled="readOnly" @click="deleteItem(row.id)">删</el-button>
-        </template>
-      </el-table-column>
-    </el-table>
+        <!-- 操作：只剩一个 ⋯，点开后是全部行操作（含打开单项） -->
+        <el-table-column label="操作" width="64" fixed="right" align="center" class-name="ops-cell">
+          <template #default="{ row }">
+            <el-dropdown trigger="click" placement="bottom-end"
+                         @command="command => onRowCommand(row, command)">
+              <!-- EP 用 role=button 的容器包住触发元素并转发属性；用真 button 才能
+                   Enter/Space 打开，可读名称由 aria-label 给出（⋯ 只是图形） -->
+              <el-button size="small" class="menu-button" :aria-label="`${row.name} 的行操作`"
+                         :title="`${row.name} 的行操作`">⋯</el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="open">打开单项</el-dropdown-item>
+                  <el-dropdown-item command="copy" :disabled="readOnly">复制</el-dropdown-item>
+                  <el-dropdown-item command="up" :disabled="readOnly || !canMove(row, -1)">上移</el-dropdown-item>
+                  <el-dropdown-item command="down" :disabled="readOnly || !canMove(row, 1)">下移</el-dropdown-item>
+                  <el-dropdown-item command="html" divided>导出 HTML</el-dropdown-item>
+                  <el-dropdown-item command="md">导出 Markdown</el-dropdown-item>
+                  <el-dropdown-item command="delete" divided :disabled="readOnly">删除</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
 
     <Teleport to="body">
       <dialog ref="tableDialog" class="table-dialog" aria-labelledby="batch-table-heading"
@@ -399,7 +562,7 @@ async function onExportRowMd(row) {
     </Teleport>
 
     <el-dialog v-model="uniVisible" :title="uniField ? `统一设置 · ${uniField.label || uniField.name}` : '统一设置（应用到全部行）'"
-               :width="uniField ? 'min(880px, calc(100% - 32px))' : '480px'" :close-on-click-modal="false"
+               :width="uniField ? 'min(880px, calc(100% - 32px))' : 'min(480px, calc(100% - 32px))'" :close-on-click-modal="false"
                :close-on-press-escape="!store.tableDrafts.size" :show-close="!store.tableDrafts.size">
       <template v-if="uniField">
         <TableEditor :key="uniField.name" :field="uniField" :value="uniTables[uniField.name]"
@@ -451,46 +614,119 @@ async function onExportRowMd(row) {
 </template>
 
 <style scoped>
-.table-dialog {
-  --table-dialog-top: 15vh;
-  width: min(880px, calc(100% - 32px)); max-height: calc(100% - var(--table-dialog-top) - 16px);
-  margin-block: var(--table-dialog-top) auto;
-  box-sizing: border-box; padding: 24px; overflow: auto; scrollbar-gutter: stable; overscroll-behavior: contain;
-  color: var(--cb-text); background: var(--cb-l2-bg);
-  backdrop-filter: blur(var(--cb-l2-blur)) saturate(var(--cb-l2-sat));
-  border: 1px solid var(--cb-glass-hi); border-radius: var(--cb-r-card); corner-shape: squircle;
-  box-shadow: inset 0 1px var(--cb-glass-hi), inset 0 -1px var(--cb-glass-lo), var(--cb-sh-near), var(--cb-sh-far);
-}
-.table-dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: var(--cb-border-strong); }
-.table-dialog h1 { margin: 0 0 12px; font: 600 16px var(--cb-font-display); }
-.table-dialog-footer { display: flex; justify-content: flex-end; margin-top: 12px; }
+/* ══════════ 骨架：顶栏 → 统计条 → 表格（占满余下高度，表内滚动）══════════ */
 .batch {
-  height: 100%; display: flex; flex-direction: column;
-  padding: 12px 14px;
+  /* flex 列：统计条或表格任一缺失时，剩下的那个仍然撑满余下高度 */
+  display: flex;
+  flex-direction: column;
+  block-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 0;
+  background: var(--cb-surface);
 }
-.toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
-.summary { color: var(--cb-text-2); font-size: 13px; }
-.bad { color: var(--cb-bad); }
-.hint { color: var(--cb-text-3); font-size: 12px; }
-.unit { color: var(--cb-text-3); font-size: 11px; margin-left: 4px; font-weight: 400; }
-.grid { flex: 1; }
-/* 表格嵌在卡内：入口圆角小一档（8px），不贴卡边 */
-.grid { border-radius: var(--cb-r-ctl); corner-shape: squircle; }
-.grid :deep(.el-table__inner-wrapper::before) { border-radius: var(--cb-r-ctl); }
+.batch-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  min-block-size: var(--cb-panel-header, 68px);
+  padding: 12px 20px 8px;
+}
+.batch-context {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-inline-size: 0;
+}
+.batch-title { margin: 0; white-space: nowrap; font: 650 18px/1.3 var(--cb-font-display); }
+.batch-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.batch-tools .el-button + .el-button { margin-inline-start: 0; }
+
+.batch-strip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 0 20px 12px;
+  color: var(--cb-text-2);
+  font-size: 13px;
+}
+.batch-strip .stat { white-space: nowrap; }
+.batch-strip .stat b { color: var(--cb-text); font-family: var(--cb-font-num); font-variant-numeric: tabular-nums; }
+.batch-strip .bad-count { color: var(--cb-bad); font-weight: 650; }
+.batch-strip .hint { color: var(--cb-text-3); font-size: 12px; }
+
+/* 空状态：没有模板 / 模板参数未就绪 / 还没有计算项 */
+.batch-empty {
+  flex: 1 1 auto;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
+  margin: 0 16px 16px;
+  padding: 40px 20px;
+  border: 1px dashed var(--cb-border);
+  border-radius: var(--cb-r-ctl);
+  color: var(--cb-text-2);
+  font-size: 13px;
+  text-align: center;
+}
+.batch-empty strong { color: var(--cb-text); font: 650 15px/1.4 var(--cb-font-display); }
+
+/* ══════════ 表格容器：可聚焦的具名区域 ══════════ */
+.table-scroll {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  min-block-size: 0;
+  margin: 0 16px 16px;
+  overflow: hidden;
+  border: 1px solid var(--cb-border);
+  border-radius: var(--cb-r-ctl);
+  background: var(--cb-surface-solid);
+}
+.grid :deep(.el-table__body-wrapper .el-scrollbar__wrap:focus-visible) { outline: 2px solid var(--cb-accent); outline-offset: -2px; }
+.grid { block-size: 100%; }
+
 /* 单元格/表头单行显示，不换行（配合 min-width 拖动下限） */
 .grid :deep(.el-table__cell .cell) { white-space: nowrap; }
-/* 操作列按钮收紧，保证完整显示 */
-.grid :deep(td:last-child .el-button) { padding: 5px 6px; }
-.grid :deep(td:last-child .el-button + .el-button) { margin-left: 4px; }
-/* 列多时横向滚动条常显（el-scrollbar 默认 hover 才出现，容易被认为不能滚） */
+/* 列多时横向、行多时纵向滚动条都常显（el-scrollbar 默认 hover 才出现，容易被认为不能滚） */
 .grid :deep(.el-scrollbar__bar.is-horizontal) { display: block !important; opacity: 1; height: 10px; }
+.grid :deep(.el-scrollbar__bar.is-vertical) { display: block !important; opacity: 1; width: 10px; }
 .grid :deep(.el-input__inner), .grid :deep(.el-input-number__decreasing),
 .grid :deep(.el-input-number__increasing) { text-align: left; }
+
+/* ══════════ 名称格：输入框 + 打开单项 ══════════ */
+.name-box { display: flex; align-items: center; gap: 2px; min-inline-size: 0; }
+.name-input { flex: 1; min-inline-size: 0; }
+.name-input :deep(.el-input__inner) { text-overflow: ellipsis; }
+.name-open { flex: none; padding-inline: 4px; color: var(--cb-accent); font-size: 13px; }
+
+/* ══════════ 结论 / 最大比值 ══════════ */
+.verdict-tag { cursor: default; }
+.verdict-tag:focus-visible { outline: 2px solid var(--cb-accent); outline-offset: 2px; }
+.ratio-pending, .ratio-empty { color: var(--cb-text-3); }
+.ratio-val { font-family: var(--cb-font-num); font-variant-numeric: tabular-nums; }
+.ok { color: var(--cb-ok); }
+.over { color: var(--cb-bad); }
+
+/* ══════════ 行操作：一个瘦 ⋯ 按钮（点开是全部行操作）══════════ */
+.ops-cell .cell { padding-inline: 0; }
+.menu-button {
+  min-inline-size: 30px;
+  padding: 2px 6px;
+  color: var(--cb-text-2);
+  font-size: 15px;
+  line-height: 1;
+}
+
 /* 结果指标列：纯文本，随全局单行规则即可，稍微收紧字号 */
 .metric-cell { font-size: 13px; }
 .num { width: 100%; }
-.ok { color: var(--cb-ok); }
-.over { color: var(--cb-bad); }
+.unit { color: var(--cb-text-3); font-size: 11px; margin-left: 4px; font-weight: 400; }
 .col-row { margin-bottom: 4px; }
 /* 派生只读列（自动带出的值）：纯读数，不给输入框 */
 .derived-cell { display: inline-flex; align-items: center; gap: 6px; }
@@ -501,13 +737,51 @@ async function onExportRowMd(row) {
 .derived-tag {
   font-size: 11px; line-height: 16px; padding: 0 5px; flex: none;
   border-radius: var(--cb-r-pill); color: var(--cb-text-3);
-  background: rgba(15, 34, 64, .06);
+  background: var(--cb-hover);
 }
-.derived-tag.warn { color: var(--cb-warn); background: rgba(154, 103, 0, .10); }
-.tip-pre { max-height: 220px; overflow: auto; font-size: 11px; }
-.uni-hint { font-size: 12px; color: var(--cb-text-3); line-height: 1.6;
-            margin-bottom: 12px; padding: 8px 10px;
-            background: rgba(255, 255, 255, .55); border: 1px solid var(--cb-border);
-            border-radius: var(--cb-r-ctl); corner-shape: squircle; }
+.derived-tag.warn { color: var(--cb-warn); background: var(--cb-accent-soft); }
+.tip-pre {
+  max-block-size: 220px; max-inline-size: 380px; overflow: auto; margin: 0;
+  font-size: 11px; line-height: 1.5; white-space: pre-wrap;
+}
+
+/* ══════════ 表格参数对话框 ══════════ */
+.table-dialog {
+  --table-dialog-top: 15vh;
+  width: min(880px, calc(100% - 32px)); max-height: calc(100% - var(--table-dialog-top) - 16px);
+  margin-block: var(--table-dialog-top) auto;
+  box-sizing: border-box; padding: 24px; overflow: auto; scrollbar-gutter: stable; overscroll-behavior: contain;
+  color: var(--cb-text); background: var(--cb-l2-bg);
+  backdrop-filter: blur(var(--cb-l2-blur)) saturate(var(--cb-l2-sat));
+  border: 1px solid var(--cb-border); border-radius: var(--cb-r-card); corner-shape: squircle;
+  box-shadow: var(--cb-sh-near), var(--cb-sh-far);
+}
+.table-dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: var(--cb-overlay, var(--cb-border-strong)); }
+.table-dialog h1 { margin: 0 0 12px; font: 650 16px var(--cb-font-display); }
+.table-dialog-footer { display: flex; justify-content: flex-end; margin-top: 12px; }
+
+/* ══════════ 统一设置 ══════════ */
+.uni-hint {
+  font-size: 12px; color: var(--cb-text-2); line-height: 1.6;
+  margin-bottom: 12px; padding: 8px 10px;
+  background: var(--cb-hover); border: 1px solid var(--cb-border);
+  border-radius: var(--cb-r-ctl); corner-shape: squircle;
+}
 .mixed-mark { color: var(--cb-warn); font-weight: 600; }
+
+/* ══════════ 容器变窄：留白收紧（结论列的解固定由脚本按同一 640px 断点处理）══════════ */
+@container workbench (width < 860px) {
+  .batch-header { padding-inline: 12px; }
+  .batch-strip { padding-inline: 12px; }
+  .table-scroll { margin-inline: 8px; }
+}
+@container workbench (width < 640px) {
+  .batch-header { gap: 8px 12px; padding-block: 10px 6px; }
+  .batch-title { font-size: 16px; }
+  .batch-strip { font-size: 12px; gap: 4px 12px; }
+  .batch-strip .hint { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .batch * { transition: none; }
+}
 </style>
